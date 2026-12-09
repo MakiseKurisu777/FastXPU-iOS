@@ -1,0 +1,27 @@
+# 构建产物
+Build/
+DerivedData/
+*.ipa
+*.dSYM
+*.xcarchive
+
+# 日志
+*.log
+
+# Xcode 用户态
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+
+# 系统垃圾
+.DS_Store
+._*
+
+# 图标由 Scripts/make-icon.swift 生成，不入库
+FastXPU/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
+# 本机密钥，不入库
+FastXPU/Core/Secrets.swift
+
+# 内部交接笔记（含接口路径与逆向细节），本地保留
+docs/iOS移植说明.md
