@@ -224,16 +224,12 @@ final class BathApi {
 
     /// 洗澡记录：按自然月逐个查（官方用水记录页就是这么取的），默认回溯 12 个月。
     func allDebitRecords(monthsBack: Int = 12, maxPages: Int = 5) async throws -> [BathMonth] {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM"
-        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let cal = CampusDate.calendar
         let thisMonth = cal.date(from: cal.dateComponents([.year, .month], from: Date())) ?? Date()
         var out: [BathMonth] = []
         for i in 0..<monthsBack {
             guard let d = cal.date(byAdding: .month, value: -i, to: thisMonth) else { continue }
-            let key = f.string(from: d)
+            let key = String(CampusDate.key(d).prefix(7))
             var collected = 0
             var total = -1
             for p in 1...maxPages {

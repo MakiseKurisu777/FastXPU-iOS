@@ -4,7 +4,6 @@ import SwiftUI
 /// 门户没有可用的改密接口，所以这里不做改密。
 struct ProfileScreen: View {
     @ObservedObject var vm: AppViewModel
-    @Environment(\.pal) private var pal
     @State private var confirmLogout = false
 
     private var version: String {
@@ -14,52 +13,33 @@ struct ProfileScreen: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                SectionCard {
-                    CardTitle(text: "账号")
-                    Spacer().frame(height: 10)
-                    switch vm.portalUser {
-                    case .ok(let u):
-                        InfoGrid(pairs: [
-                            ("学号", u.account.isEmpty ? vm.account : u.account),
-                            ("姓名", u.name),
-                            ("院系", u.dept),
-                            ("身份", u.type),
-                            ("手机", u.phone),
-                            ("性别", u.sex),
-                        ])
-                    case .idle, .loading:
-                        Loading().frame(height: 90)
-                    case .err(let m):
-                        Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        Spacer().frame(height: 8)
-                        GhostButton("重试") { vm.loadPortalUser() }
-                    }
-                }
-
-                SectionCard {
-                    CardTitle(text: "关于")
-                    Spacer().frame(height: 6)
-                    Row2(label: "版本", value: version)
-                }
-
-                SectionCard {
-                    Button { confirmLogout = true } label: {
-                        Text("退出登录")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(pal.bad)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .contentShape(Rectangle())
-                    }
-                    .pressable()
+        List {
+            Section("账号") {
+                switch vm.portalUser {
+                case .ok(let user):
+                    LabeledContent("学号", value: user.account.isEmpty ? vm.account : user.account)
+                    LabeledContent("姓名", value: user.name)
+                    LabeledContent("院系", value: user.dept)
+                    LabeledContent("身份", value: user.type)
+                    LabeledContent("手机", value: user.phone)
+                    LabeledContent("性别", value: user.sex)
+                case .idle, .loading:
+                    ProgressView("正在读取账号…")
+                case .err(let message):
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    Button("重试") { vm.loadPortalUser() }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
+
+            Section("关于") {
+                LabeledContent("版本", value: version)
+            }
+
+            Section {
+                Button("退出登录", role: .destructive) { confirmLogout = true }
+            }
         }
-        .background(pal.bg.ignoresSafeArea())
+        .listStyle(.insetGrouped)
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { vm.loadPortalUser() }

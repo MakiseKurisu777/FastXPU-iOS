@@ -20,7 +20,7 @@ struct YearlyScreen: View {
                 })
             }
             if loading {
-                Color.white.ignoresSafeArea()
+                pal.bg.ignoresSafeArea()
                 Loading(text: "正在打开问卷…")
             }
         }
@@ -30,7 +30,13 @@ struct YearlyScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("重载") { token += 1; loading = true; slow = false }
+                Button {
+                    token += 1
+                    loading = true
+                    slow = false
+                } label: {
+                    Label("重新加载", systemImage: "arrow.clockwise")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("关闭") {
@@ -39,15 +45,14 @@ struct YearlyScreen: View {
                 }
             }
         }
-        .task {
-            // 12 秒还没加载完：撤掉遮罩，让用户看到 WebView 实际内容（可能是报错页）
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+        .task(id: token) {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
             if loading { loading = false; slow = true }
         }
         .overlay(alignment: .bottom) {
             if slow {
-                Text("页面 12 秒没加载完。点右上「重载」再试一次")
-                    .font(.system(size: 12)).foregroundStyle(pal.inkSub)
+                Text("页面加载较慢，可以重新加载。")
+                    .font(.footnote).foregroundStyle(.secondary)
                     .padding(10)
                     .frame(maxWidth: .infinity)
                     .background(pal.surface)
@@ -84,7 +89,7 @@ struct OfficialPageScreen: View {
                 )
             }
             if loading {
-                Color.white.ignoresSafeArea()
+                pal.bg.ignoresSafeArea()
                 Loading(text: loadingText)
             }
         }
@@ -94,20 +99,26 @@ struct OfficialPageScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("重载") { token += 1; loading = true; slow = false }
+                Button {
+                    token += 1
+                    loading = true
+                    slow = false
+                } label: {
+                    Label("重新加载", systemImage: "arrow.clockwise")
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("关闭") { dismiss() }
             }
         }
-        .task {
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+        .task(id: token) {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
             if loading { loading = false; slow = true }
         }
         .overlay(alignment: .bottom) {
             if slow {
-                Text("页面 12 秒没加载完。点右上「重载」再试一次")
-                    .font(.system(size: 12)).foregroundStyle(pal.inkSub)
+                Text("页面加载较慢，可以重新加载。")
+                    .font(.footnote).foregroundStyle(.secondary)
                     .padding(10)
                     .frame(maxWidth: .infinity)
                     .background(pal.surface)
@@ -141,7 +152,7 @@ struct OfficialWebView: View {
                 )
             }
             if loading {
-                Color.white.ignoresSafeArea()
+                pal.bg.ignoresSafeArea()
                 Loading(text: "正在打开官方充值页…")
             }
         }

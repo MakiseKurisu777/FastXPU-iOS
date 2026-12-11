@@ -1,27 +1,5 @@
 import SwiftUI
 
-private enum CampusTab: Int, CaseIterable {
-    case wz, dorm, net
-    var label: String {
-        switch self {
-        case .wz: return "学工"
-        case .dorm: return "宿舍"
-        case .net: return "校园网"
-        }
-    }
-}
-
-private let dt: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "MM-dd HH:mm"
-    return f
-}()
-
-private func fmt(_ ms: Int64) -> String {
-    if ms <= 0 { return "-" }
-    return dt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
-}
-
 /// 校园网设备备注。
 /// 备注绑 MAC：MAC 是网卡硬件地址，不随 IP 变；校园网 IP 是 DHCP 分配的，会变。
 enum NetNote {
@@ -77,303 +55,179 @@ enum YearlySeen {
     static func mark() { UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key) }
 }
 
-struct CampusScreen: View {
-    @ObservedObject var vm: AppViewModel
-    var onSign: () -> Void
-    var onLeave: () -> Void
-    var onLog: () -> Void
-    var onYearly: () -> Void
-    @Environment(\.pal) private var pal
-    @State private var tab: CampusTab
-    @State private var showInOut = false
-    @State private var showDrSelf = false
-
-    /// initialTab：0 学工 / 1 宿舍 / 2 校园网（主页三个入口各停在自己的 tab）
-    init(vm: AppViewModel, initialTab: Int = 0,
-         onSign: @escaping () -> Void = {},
-         onLeave: @escaping () -> Void = {},
-         onLog: @escaping () -> Void = {},
-         onYearly: @escaping () -> Void = {}) {
-        self.vm = vm
-        self.onSign = onSign
-        self.onLeave = onLeave
-        self.onLog = onLog
-        self.onYearly = onYearly
-        _tab = State(initialValue: CampusTab(rawValue: initialTab) ?? .wz)
-    }
-
-    private func load(_ t: CampusTab) {
-        switch t {
-        case .wz:
-            vm.loadWzUser(); vm.loadSigns(); vm.loadLeaves(); vm.loadNoticeCounts()
-        case .dorm:
-            vm.loadDorm()
-        case .net:
-            vm.loadNet(); vm.loadDevices(); vm.loadOnlineToday()
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Segmented(labels: CampusTab.allCases.map(\.label),
-                      selected: Binding(
-                        get: { tab.rawValue },
-                        set: { tab = CampusTab(rawValue: $0) ?? .wz }))
-                .onChange(of: tab) { _, t in load(t) }
-            Spacer().frame(height: 8)
-            Group {
-                switch tab {
-                case .wz:
-                    WzView(vm: vm, onSign: onSign, onLeave: onLeave, onYearly: onYearly,
-                           onInOut: { vm.openInOut(); showInOut = true })
-                case .dorm:
-                    DormView(vm: vm)
-                case .net:
-                    NetView(vm: vm, onUnbind: { vm.openDrSelf(); showDrSelf = true })
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(pal.bg.ignoresSafeArea())
-        .navigationTitle("校园")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("日志", action: onLog)
-            }
-        }
-        .onAppear { load(tab) }
-        .sheet(isPresented: $showInOut) {
-            NavigationStack {
-                switch vm.inOut {
-                case .ok(let p):
-                    OfficialPageScreen(page: p, title: "离返校申请", referer: Const.wz, tag: "inout")
-                case .idle, .loading:
-                    Loading(text: "正在打开离返校…")
-                case .err(let m):
-                    ErrorBox(message: m) { vm.openInOut() }
-                }
-            }
-        }
-        .sheet(isPresented: $showDrSelf) {
-            NavigationStack {
-                switch vm.drSelf {
-                case .ok(let p):
-                    OfficialPageScreen(page: p, title: "校园网自助系统", referer: Const.dr,
-                                       tag: "drself", loadingText: "正在打开自助系统…")
-                case .idle, .loading:
-                    Loading(text: "正在打开自助系统…")
-                case .err(let m):
-                    ErrorBox(message: m) { vm.openDrSelf() }
-                }
-            }
-        }
-    }
-}
-
-/// 一行提示：有新东西要处理
-private struct TipLine: View {
-    let text: String
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.circle.fill").font(.system(size: 11))
-            Text(text).font(.system(size: 12))
-            Spacer()
-        }
-        .foregroundStyle(pal.warn)
-        .padding(.top, 6)
-    }
-}
-
 // MARK: - 学工
 
-private struct WzView: View {
+struct StudentAffairsScreen: View {
     @ObservedObject var vm: AppViewModel
     let onSign: () -> Void
     let onLeave: () -> Void
     let onYearly: () -> Void
-    let onInOut: () -> Void
     @Environment(\.pal) private var pal
+    @State private var showInOut = false
+
+    private var signSummary: String {
+        guard let list = vm.signs.value else { return vm.signs.isLoading ? "正在读取…" : "查看签到记录" }
+        let pending = list.filter { $0.type == 0 && $0.signStatus != 2 }
+        if let next = pending.first { return "\(pending.count) 条待签 · \(next.signTitle)" }
+        return "暂无待签"
+    }
+
+    private var leaveSummary: String {
+        guard let list = vm.leaves.value else { return vm.leaves.isLoading ? "正在读取…" : "申请与审批记录" }
+        let changed = LeaveSeen.changed(list)
+        if changed > 0 { return "\(changed) 条请假状态有更新" }
+        return list.isEmpty ? "暂无请假记录" : "查看最近 \(list.count) 条记录"
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                Button(action: onSign) {
-                    SectionCard {
-                        let pending = vm.signs.value?.filter { $0.type == 0 && $0.signStatus != 2 }.count ?? 0
-                        CardTitle(text: "签到", trailing: pending > 0 ? "\(pending) 条待签" : "进入")
-                        Spacer().frame(height: 6)
-                        switch vm.signs {
-                        case .ok(let list):
-                            if list.isEmpty {
-                                EmptyBox(text: "暂无签到消息")
-                            } else {
-                                let next = list.first { $0.type == 0 && $0.signStatus != 2 } ?? list[0]
-                                Text(next.signTitle)
-                                    .font(.system(size: 14, weight: .medium)).foregroundStyle(pal.ink)
-                                Spacer().frame(height: 3)
-                                Text("\(fmt(next.start)) – \(fmt(next.end))")
-                                    .font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                                if pending > 0 {
-                                    TipLine(text: "有 \(pending) 个新签到还没完成")
-                                }
-                            }
-                        case .idle, .loading:
-                            Loading().frame(height: 48)
-                        case .err(let m):
-                            Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        }
-                    }
-                }
-                .pressable()
-
-                Button {
-                    LeaveSeen.save(vm.leaves.value ?? [])
+        List {
+            Section("学生事务") {
+                serviceButton("签到", icon: "location", detail: signSummary, action: onSign)
+                serviceButton("请假", icon: "calendar.badge.clock", detail: leaveSummary) {
+                    if let leaves = vm.leaves.value { LeaveSeen.save(leaves) }
                     onLeave()
-                } label: {
-                    SectionCard {
-                        CardTitle(text: "请假",
-                                  trailing: vm.leaves.value.map { "\($0.count) 条" } ?? "进入")
-                        Spacer().frame(height: 6)
-                        switch vm.leaves {
-                        case .ok(let list):
-                            if list.isEmpty {
-                                EmptyBox(text: "还没有请假记录")
-                            } else {
-                                let top = list[0]
-                                Text("\(top.leaveType) · \(top.beginTime) → \(top.finalTime)")
-                                    .font(.system(size: 14)).foregroundStyle(pal.ink)
-                                if !top.reason.isEmpty {
-                                    Spacer().frame(height: 3)
-                                    Text(top.reason)
-                                        .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                                        .lineLimit(1)
-                                }
-                                let changed = LeaveSeen.changed(list)
-                                if changed > 0 {
-                                    TipLine(text: "有 \(changed) 条请假状态更新了")
-                                }
-                            }
-                        case .idle, .loading:
-                            Loading().frame(height: 48)
-                        case .err(let m):
-                            Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        }
-                    }
                 }
-                .pressable()
-
-                Button {
+                serviceButton("离返校", icon: "arrow.left.arrow.right", detail: "批次、申请与审批进度") { showInOut = true }
+            }
+            Section("问卷与测评") {
+                NavigationLink {
+                    StudentSurveyScreen(vm: vm)
+                } label: {
+                    row("学工问卷", icon: "list.bullet.clipboard", detail: "查看和填写学校发布的问卷")
+                }
+                serviceButton("年度考核测评", icon: "chart.bar.xaxis", detail: yearlySummary) {
                     YearlySeen.mark()
                     onYearly()
-                } label: {
-                    SectionCard {
-                        CardTitle(text: "问卷填写", trailing: "进入")
-                        Spacer().frame(height: 4)
-                        Text("年度考核测评（官方页面）")
-                            .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                        if let last = YearlySeen.last() {
-                            Spacer().frame(height: 3)
-                            Text("上次打开：\(last.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                        } else {
-                            TipLine(text: "还没在这里确认过填写状态")
-                        }
-                    }
-                }
-                .pressable()
-
-                Button(action: onInOut) {
-                    SectionCard {
-                        CardTitle(text: "离返校申请", trailing: "进入")
-                        Spacer().frame(height: 4)
-                        Text("打开官方离返校页面办理")
-                            .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                    }
-                }
-                .pressable()
-
-                SectionCard {
-                    CardTitle(text: "学生信息")
-                    Spacer().frame(height: 8)
-                    switch vm.wzUser {
-                    case .ok(let u):
-                        InfoGrid(pairs: [
-                            ("姓名", u.name), ("学号", u.number),
-                            ("学院", u.college), ("专业", u.major),
-                            ("班级", u.classes), ("学历", u.degree),
-                            ("校区", u.area), ("宿舍", "\(u.location) \(u.dorm)"),
-                            ("手机", u.phone), ("邮箱", u.email),
-                        ])
-                    case .idle, .loading:
-                        Loading().frame(height: 120)
-                    case .err(let m):
-                        Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    }
-                }
-
-                SectionCard {
-                    CardTitle(text: "通知未读")
-                    Spacer().frame(height: 12)
-                    switch vm.noticeCounts {
-                    case .ok(let c):
-                        HStack {
-                            Stat(label: "类型一", value: "\(c.count1)")
-                            Spacer()
-                            Stat(label: "类型二", value: "\(c.count2)")
-                            Spacer()
-                            Stat(label: "类型三", value: "\(c.count3)")
-                            Spacer()
-                            Stat(label: "类型四", value: "\(c.count4)")
-                        }
-                    case .idle, .loading:
-                        Loading().frame(height: 60)
-                    case .err(let m):
-                        Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
+            Section("学生信息") {
+                switch vm.wzUser {
+                case .ok(let student):
+                    LabeledContent("姓名", value: student.name)
+                    LabeledContent("学院", value: student.college)
+                    DisclosureGroup("完整学生信息") {
+                        LabeledContent("学号", value: student.number)
+                        LabeledContent("专业", value: student.major)
+                        LabeledContent("班级", value: student.classes)
+                        LabeledContent("学历", value: student.degree)
+                        LabeledContent("校区", value: student.area)
+                        LabeledContent("宿舍", value: "\(student.location) \(student.dorm)")
+                        LabeledContent("手机", value: student.phone)
+                        LabeledContent("邮箱", value: student.email)
+                    }
+                case .idle, .loading:
+                    ProgressView("正在读取学生信息…")
+                case .err(let message):
+                    Button("重新读取学生信息") { vm.loadWzUser() }
+                        .accessibilityHint(message)
+                }
+            }
+            Section("通知") {
+                switch vm.noticeCounts {
+                case .ok(let count):
+                    DisclosureGroup("未读通知 · \(count.count1 + count.count2 + count.count3 + count.count4)") {
+                        LabeledContent("类型一", value: "\(count.count1)")
+                        LabeledContent("类型二", value: "\(count.count2)")
+                        LabeledContent("类型三", value: "\(count.count3)")
+                        LabeledContent("类型四", value: "\(count.count4)")
+                    }
+                case .idle, .loading:
+                    ProgressView("正在读取未读通知…")
+                case .err:
+                    Button("重新读取未读通知") { vm.loadNoticeCounts() }
+                }
+            }
         }
-        .refreshable {
-            vm.loadWzUser()
-            vm.loadSigns()
-            vm.loadLeaves()
-            vm.loadNoticeCounts()
+        .listStyle(.insetGrouped)
+        .navigationTitle("学工")
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { load() }
+        .task {
+            if case .idle = vm.wzUser { vm.loadWzUser() }
+            if case .idle = vm.signs { vm.loadSigns() }
+            if case .idle = vm.leaves { vm.loadLeaves() }
+            if case .idle = vm.noticeCounts { vm.loadNoticeCounts() }
         }
+        .sheet(isPresented: $showInOut) {
+            NavigationStack { InOutScreen(vm: vm) }
+        }
+    }
+
+    private func load() {
+        vm.loadWzUser()
+        vm.loadSigns()
+        vm.loadLeaves()
+        vm.loadNoticeCounts()
+    }
+
+    private var yearlySummary: String {
+        guard let last = YearlySeen.last() else { return "打开学校测评页面" }
+        return "上次打开 \(last.formatted(date: .abbreviated, time: .shortened))"
+    }
+
+    private func serviceButton(_ title: String, icon: String, detail: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                row(title, icon: icon, detail: detail)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func row(_ title: String, icon: String, detail: String) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+        } icon: {
+            Image(systemName: icon)
+                .font(.body.weight(.medium))
+                .foregroundStyle(pal.accent)
+                .frame(width: 36, height: 36)
+                .background(pal.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .padding(.vertical, 3)
     }
 }
 
 // MARK: - 宿舍
 
-private struct DormView: View {
+struct DormView: View {
     @ObservedObject var vm: AppViewModel
 
     var body: some View {
-        switch vm.dorm {
-        case .ok(let list):
-            if list.isEmpty {
-                EmptyBox(text: "没有宿舍信息")
-            } else {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        ForEach(Array(list.enumerated()), id: \.offset) { _, r in
-                            DormCard(r: r)
+        Group {
+            switch vm.dorm {
+            case .ok(let list):
+                if list.isEmpty {
+                    EmptyBox(text: "没有宿舍信息")
+                } else {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(Array(list.enumerated()), id: \.offset) { _, r in
+                                DormCard(r: r)
+                            }
                         }
+                        .screenContent()
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+                    .refreshable { vm.loadDorm() }
                 }
-                .refreshable { vm.loadDorm() }
+            case .idle, .loading:
+                Loading()
+            case .err(let m):
+                ErrorBox(message: m) { vm.loadDorm() }
             }
-        case .idle, .loading:
-            Loading()
-        case .err(let m):
-            ErrorBox(message: m) { vm.loadDorm() }
         }
+        .navigationTitle("宿舍")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if case .idle = vm.dorm { vm.loadDorm() } }
     }
 }
 
@@ -385,15 +239,13 @@ private struct DormCard: View {
         SectionCard {
             CardTitle(text: "\(r.buildingName) \(r.roomName)", trailing: r.roomType)
             Spacer().frame(height: 12)
-            HStack {
+            MetricRow {
                 Stat(label: "剩余电量",
                      value: r.surplusElectric.map { String(format: "%.2f", $0) } ?? "未接入",
                      unit: r.surplusElectric != nil ? "度" : "")
-                Spacer()
                 Stat(label: "欠费",
                      value: r.arrears.map { String(format: "%.2f", $0) } ?? "-",
                      unit: r.arrears != nil ? "元" : "")
-                Spacer()
                 Stat(label: "床位", value: "\(r.checkedBeds)/\(r.totalBeds)")
             }
             Spacer().frame(height: 12)
@@ -407,150 +259,191 @@ private struct DormCard: View {
 
 // MARK: - 校园网
 
-private struct NetView: View {
+struct NetView: View {
     @ObservedObject var vm: AppViewModel
-    let onUnbind: () -> Void
-    @Environment(\.pal) private var pal
+    @State private var showSelfService = false
 
-    /// 这台设备现在是否在线 + 最近一次登录用的 IP
-    private func onlineInfo(_ mac: String) -> (Bool, String) {
-        guard let logs = vm.onlineLogs.value else { return (false, "") }
+    private func latestLog(for mac: String) -> OnlineLog? {
         let key = NetNote.norm(mac)
-        guard let last = logs.first(where: { NetNote.norm($0.mac) == key }) else { return (false, "") }
-        return (last.logoutTime == 0, last.ip)
+        guard !key.isEmpty else { return nil }
+        return vm.onlineLogs.value?.filter { NetNote.norm($0.mac) == key }.max { $0.loginTime < $1.loginTime }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                SectionCard {
-                    CardTitle(text: "账户", trailing: vm.net.value?.serviceName)
-                    Spacer().frame(height: 12)
-                    switch vm.net {
-                    case .ok(let n):
-                        HStack {
-                            Stat(label: "已用流量", value: String(format: "%.1f", n.useFlowMb / 1024), unit: "GB")
-                            Spacer()
-                            Stat(label: "已用时长", value: "\(n.useTimeMin / 60)", unit: "小时")
-                            Spacer()
-                            Stat(label: "余额", value: String(format: "%.2f", n.leftMoney), unit: "元")
-                        }
-                        Spacer().frame(height: 12)
-                        ThinDivider()
-                        Spacer().frame(height: 8)
-                        InfoGrid(pairs: [
-                            ("账号", n.userName), ("姓名", n.realName),
-                            ("套餐", n.groupName), ("装机位置", n.installLocal),
-                            ("下行", String(format: "%.2f GB", n.downFlowMb / 1024)),
-                            ("上行", String(format: "%.2f GB", n.upFlowMb / 1024)),
-                            ("终端上限", "\(n.ipMaxCount) 台"),
-                            ("剩余时长", "\(n.leftTime / 60) 小时"),
-                        ])
-                    case .idle, .loading:
-                        Loading().frame(height: 120)
-                    case .err(let m):
-                        Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
+        List {
+            Section("用量与余额") {
+                switch vm.net {
+                case .ok(let account):
+                    LabeledContent("已用流量", value: traffic(account.useFlowMb))
+                    LabeledContent("已用时长", value: duration(account.useTimeMin))
+                    LabeledContent("账户余额", value: String(format: "%.2f 元", account.leftMoney))
+                    DisclosureGroup("账户与套餐详情") {
+                        if !account.userName.isEmpty { LabeledContent("账号", value: account.userName) }
+                        if !account.realName.isEmpty { LabeledContent("姓名", value: account.realName) }
+                        if !account.serviceName.isEmpty { LabeledContent("服务", value: account.serviceName) }
+                        if !account.groupName.isEmpty { LabeledContent("套餐", value: account.groupName) }
+                        if !account.installLocal.isEmpty { LabeledContent("装机位置", value: account.installLocal) }
+                        LabeledContent("下行流量", value: traffic(account.downFlowMb))
+                        LabeledContent("上行流量", value: traffic(account.upFlowMb))
+                        LabeledContent("终端上限", value: "\(account.ipMaxCount) 台")
+                        LabeledContent("剩余时长", value: duration(account.leftTime))
                     }
-                }
-
-                SectionCard {
-                    let list = vm.devices.value ?? []
-                    let onlineCount = list.filter { onlineInfo($0.mac).0 }.count
-                    CardTitle(text: "在线设备",
-                              trailing: list.isEmpty ? nil : "\(list.count) 台 · 在线 \(onlineCount) 台")
-                    Spacer().frame(height: 6)
-                    switch vm.devices {
-                    case .ok(let list):
-                        if list.isEmpty {
-                            EmptyBox(text: "没有绑定设备")
-                        } else {
-                            ForEach(Array(list.enumerated()), id: \.offset) { i, dv in
-                                if i > 0 { ThinDivider() }
-                                let info = onlineInfo(dv.mac)
-                                DeviceRow(d: dv, online: info.0, lastIp: info.1, onUnbind: onUnbind)
-                            }
-                            Spacer().frame(height: 6)
-                            Text("解绑会在校园网自助系统里打开，登录后进「服务 → 我的设备」点解除绑定")
-                                .font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                        }
-                    case .idle, .loading:
-                        Loading().frame(height: 90)
-                    case .err(let m):
-                        Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    }
+                case .idle, .loading:
+                    ProgressView("正在读取校园网账户…")
+                case .err(let message):
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    Button("重新读取账户") { vm.loadNet() }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
+
+            Section("绑定设备") {
+                switch vm.devices {
+                case .ok(let devices):
+                    if devices.isEmpty {
+                        Label("暂无绑定设备", systemImage: "laptopcomputer").foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(devices.enumerated()), id: \.offset) { _, device in
+                        let log = latestLog(for: device.mac)
+                        NavigationLink {
+                            NetDeviceDetails(device: device, log: log, manage: openSelfService)
+                        } label: {
+                            NetDeviceRow(device: device, log: log)
+                        }
+                    }
+                case .idle, .loading:
+                    ProgressView("正在读取绑定设备…")
+                case .err(let message):
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    Button("重新读取绑定设备") { vm.loadDevices() }
+                }
+            }
+
+            Section {
+                Button(action: openSelfService) {
+                    Label("校园网自助服务", systemImage: "arrow.up.right.square")
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("校园网")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if case .idle = vm.net { vm.loadNet() }
+            if case .idle = vm.devices { vm.loadDevices() }
+            if case .idle = vm.onlineLogs { vm.loadOnlineToday() }
         }
         .refreshable {
             vm.loadNet()
             vm.loadDevices()
             vm.loadOnlineToday()
         }
+        .sheet(isPresented: $showSelfService) {
+            NavigationStack {
+                switch vm.drSelf {
+                case .ok(let page):
+                    OfficialPageScreen(page: page, title: "校园网自助服务", referer: Const.dr,
+                                       tag: "drself", loadingText: "正在打开自助服务…")
+                case .idle, .loading:
+                    selfServiceStatus { Loading(text: "正在登录校园网…") }
+                case .err(let message):
+                    selfServiceStatus { ErrorBox(message: message) { vm.openDrSelf() } }
+                }
+            }
+        }
+    }
+
+    private func openSelfService() {
+        vm.openDrSelf()
+        showSelfService = true
+    }
+
+    private func selfServiceStatus<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .navigationTitle("校园网自助服务")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showSelfService = false } } }
+    }
+
+    private func traffic(_ mb: Double) -> String {
+        mb >= 1024 ? String(format: "%.2f GB", mb / 1024) : String(format: "%.1f MB", mb)
+    }
+
+    private func duration(_ minutes: Int64) -> String {
+        if minutes < 60 { return "\(minutes) 分钟" }
+        return "\(minutes / 60) 小时 \(minutes % 60) 分钟"
     }
 }
 
-private struct DeviceRow: View {
-    let d: NetDevice
-    let online: Bool
-    let lastIp: String
-    let onUnbind: () -> Void
+private extension NetDevice {
+    var displayKind: String { kind.isEmpty ? "网络设备" : kind }
+
+    var symbol: String {
+        let value = kind.lowercased()
+        if value.contains("pc") || value.contains("电脑") || value.contains("计算机") { return "desktopcomputer" }
+        if value.contains("平板") || value.contains("pad") { return "ipad" }
+        return "iphone"
+    }
+}
+
+private struct NetDeviceRow: View {
+    let device: NetDevice
+    let log: OnlineLog?
     @Environment(\.pal) private var pal
     @State private var note = ""
-    @State private var editing = false
-    @State private var draft = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 15)).foregroundStyle(pal.inkSub)
-                Text(d.kind).font(.system(size: 14, weight: .medium)).foregroundStyle(pal.ink)
-                if !note.isEmpty {
-                    Text(note).font(.system(size: 12)).foregroundStyle(pal.accent)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(pal.accent.opacity(0.12))
-                        .clipShape(Capsule())
+        Label {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(note.isEmpty ? device.displayKind : note).font(.subheadline.weight(.semibold))
+                if let log {
+                    Text(log.logoutTime == 0 ? "在线" : "离线")
+                        .font(.footnote)
+                        .foregroundStyle(log.logoutTime == 0 ? pal.ok : pal.inkSub)
+                } else if !note.isEmpty {
+                    Text(device.displayKind).font(.footnote).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Text(online ? "在线" : "离线")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(online ? pal.ok : pal.inkFaint)
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background((online ? pal.ok : pal.inkFaint).opacity(0.12))
-                    .clipShape(Capsule())
             }
-            Text("\(d.mac) · \(lastIp.isEmpty ? d.ip : lastIp)")
-                .font(.system(size: 12, design: .monospaced)).foregroundStyle(pal.inkSub)
-            HStack(spacing: 10) {
-                Text("绑定 \(String(d.bindTime.prefix(10)))")
-                    .font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                Spacer()
-                Button("备注") { draft = note; editing = true }
-                    .font(.system(size: 12)).foregroundStyle(pal.accent)
-                Button("解绑", action: onUnbind)
-                    .font(.system(size: 12)).foregroundStyle(pal.bad)
-            }
+        } icon: {
+            Image(systemName: device.symbol).foregroundStyle(pal.accent)
         }
-        .padding(.vertical, 10)
-        .onAppear { note = NetNote.get(d.mac) }
-        .alert("设备备注", isPresented: $editing) {
-            TextField("例如：我的手机 / 室友电脑", text: $draft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                NetNote.set(d.mac, draft)
-                note = NetNote.get(d.mac)
-            }
-        } message: {
-            Text("备注跟 MAC 地址绑定（\(d.mac)）。MAC 是网卡地址不会变，IP 会随校园网 DHCP 变。")
-        }
+        .padding(.vertical, 4)
+        .onAppear { note = NetNote.get(device.mac) }
     }
+}
 
-    private var icon: String {
-        let k = d.kind.lowercased()
-        if k.contains("pc") || k.contains("电脑") || k.contains("计算机") { return "desktopcomputer" }
-        if k.contains("平板") || k.contains("pad") { return "ipad" }
-        return "iphone"
+private struct NetDeviceDetails: View {
+    let device: NetDevice
+    let log: OnlineLog?
+    let manage: () -> Void
+    @State private var note = ""
+
+    var body: some View {
+        Form {
+            Section("设备") {
+                LabeledContent("类型", value: device.displayKind)
+                if !device.mac.isEmpty { LabeledContent("MAC 地址", value: device.mac) }
+                if let ip = log?.ip, !ip.isEmpty {
+                    LabeledContent("最近 IP", value: ip)
+                } else if !device.ip.isEmpty {
+                    LabeledContent("IP 地址", value: device.ip)
+                }
+                if !device.bindTime.isEmpty { LabeledContent("绑定时间", value: device.bindTime) }
+                if let log { LabeledContent("状态", value: log.logoutTime == 0 ? "在线" : "离线") }
+            }
+            if !device.mac.isEmpty {
+                Section("备注") {
+                    TextField("添加设备备注", text: $note)
+                        .onChange(of: note) { _, value in NetNote.set(device.mac, value) }
+                }
+            }
+            Section {
+                Button(action: manage) {
+                    Label("在学校自助服务中管理", systemImage: "arrow.up.right.square")
+                }
+            }
+        }
+        .navigationTitle("设备详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { note = NetNote.get(device.mac) }
     }
 }

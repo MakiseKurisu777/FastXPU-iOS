@@ -27,103 +27,94 @@ struct LoginScreen: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Text("X")
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .background(pal.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: 11))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("XPU").font(.system(size: 22)).foregroundStyle(pal.ink)
-                    Text("西安工程大学 · 校园服务").font(.system(size: 12)).foregroundStyle(pal.inkSub)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Image(systemName: "graduationcap")
+                        .font(.largeTitle)
+                        .foregroundStyle(pal.accent)
+                        .accessibilityHidden(true)
+                    Text("Fast XPU").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                    Text("西安工程大学").font(.subheadline).foregroundStyle(.secondary)
                 }
-            }
+                .padding(.vertical, 8)
 
-            Spacer().frame(height: 36)
-
-            Text("学号").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-            Spacer().frame(height: 6)
-            TextField("请输入学号", text: $account)
-                .font(.system(size: 16))
-                .foregroundStyle(pal.ink)
-                .keyboardType(.numberPad)
-                .textContentType(.username)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .disabled(working)
-                .focused($field, equals: .account)
-                .submitLabel(.next)
-                .onSubmit { field = .password }
-                .padding(.horizontal, 14)
-                .frame(height: 48)
-                .background(pal.fieldBg)
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(pal.divider, lineWidth: 1))
-
-            Spacer().frame(height: 16)
-
-            Text("统一认证密码").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-            Spacer().frame(height: 6)
-            HStack(spacing: 0) {
-                Group {
-                    if showPwd {
-                        TextField("", text: $password)
-                    } else {
-                        SecureField("", text: $password)
+                SectionCard(padding: 0) {
+                    credentialRow("学号") {
+                        TextField("请输入学号", text: $account)
+                            .keyboardType(.numberPad)
+                            .textContentType(.username)
+                            .focused($field, equals: .account)
+                            .submitLabel(.next)
+                            .onSubmit { field = .password }
+                    }
+                    Divider().padding(.leading, 16)
+                    credentialRow("统一认证密码") {
+                        HStack {
+                            Group {
+                                if showPwd {
+                                    TextField("请输入密码", text: $password)
+                                } else {
+                                    SecureField("请输入密码", text: $password)
+                                }
+                            }
+                            .textContentType(.password)
+                            .focused($field, equals: .password)
+                            .submitLabel(.go)
+                            .onSubmit { if canSubmit { submit() } }
+                            Button {
+                                showPwd.toggle()
+                                field = .password
+                            } label: {
+                                Image(systemName: showPwd ? "eye.slash" : "eye")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel(showPwd ? "隐藏密码" : "显示密码")
+                        }
                     }
                 }
-                .font(.system(size: 16))
-                .foregroundStyle(pal.ink)
-                .textContentType(.password)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .disabled(working)
-                .focused($field, equals: .password)
-                .submitLabel(.go)
-                .onSubmit { if !account.isEmpty && !password.isEmpty { submit() } }
-                .padding(.leading, 14)
 
-                Button { showPwd.toggle() } label: {
-                    Image(systemName: showPwd ? "eye.slash" : "eye")
-                        .font(.system(size: 17))
-                        .foregroundStyle(pal.inkFaint)
-                        .frame(width: 44, height: 44)
+                if let failed {
+                    Label(failed, systemImage: "exclamationmark.circle")
+                        .font(.footnote)
+                        .foregroundStyle(pal.bad)
                 }
-                .pressable()
-            }
-            .frame(height: 48)
-            .background(pal.fieldBg)
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(pal.divider, lineWidth: 1))
 
-            if let failed {
-                Spacer().frame(height: 12)
-                Text(failed).font(.system(size: 13)).foregroundStyle(pal.bad)
-            }
-
-            Spacer().frame(height: 28)
-
-            if working {
-                HStack(spacing: 10) {
-                    ProgressView().tint(pal.accent)
-                    Text("正在登录…").font(.system(size: 14)).foregroundStyle(pal.inkSub)
+                if working {
+                    ProgressView("正在登录…")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                } else {
+                    PrimaryButton("登录", enabled: canSubmit) { submit() }
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 46)
-            } else {
-                PrimaryButton("登录", enabled: !account.isEmpty && !password.isEmpty) {
-                    submit()
-                }
-            }
 
-            Spacer().frame(height: 20)
-            Text("密码只用于向学校统一认证换取一次性票据，不会发送到任何第三方服务器。")
-                .font(.system(size: 12))
-                .foregroundStyle(pal.inkFaint)
+                Text("密码用于学校统一认证。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 24)
+            .screenContent(maxWidth: 420)
         }
-        .padding(.horizontal, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollDismissesKeyboard(.interactively)
         .background(pal.bg.ignoresSafeArea())
         .sensoryFeedback(.error, trigger: failed) { _, new in new != nil }
+    }
+
+    private var canSubmit: Bool {
+        !account.trimmingCharacters(in: .whitespaces).isEmpty && !password.isEmpty
+    }
+
+    private func credentialRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(label).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)
+            content()
+                .accessibilityLabel(label)
+                .frame(minHeight: 44)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
     }
 }

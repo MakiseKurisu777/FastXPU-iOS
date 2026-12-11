@@ -78,9 +78,11 @@ enum Portal {
     }
 
     /// 走 SSO 进入 entry，cookie 写入 target。返回最终落地 URL。
-    static func sso(_ at: String, entry: String, target: Http) async throws -> String {
+    static func sso(_ at: String, entry: String, target: Http,
+                    stopAtRedirect: ((URL) -> Bool)? = nil) async throws -> String {
         await ssoLock.lock()
         defer { ssoLock.unlock() }
+        try Task.checkCancellation()
 
         let hop = Http(jar: target.cookies, followRedirects: false)
         let hdr = ["Referer": Const.portal, "User-Agent": Const.ua]
@@ -119,6 +121,11 @@ enum Portal {
             }
             WebVpn.learn(fromUrl: cur, location: loc)
             cur = resolve(cur, loc)
+            if let url = URL(string: cur), stopAtRedirect?(url) == true {
+                StageBus.shared.text = ""
+                LogStore.i("SSO 已取得 \(name) 业务票据（ticket x\(tickets)）")
+                return cur
+            }
         }
         throw XpuError("SSO 跳数用尽，停在 \(String(cur.prefix(160)))")
     }

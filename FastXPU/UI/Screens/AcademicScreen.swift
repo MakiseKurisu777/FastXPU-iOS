@@ -1,261 +1,290 @@
 import SwiftUI
 
-private enum AcademicTab: Int, CaseIterable {
-    case timetable, grade, exam
-    var label: String {
-        switch self {
-        case .timetable: return "课表"
-        case .grade: return "成绩"
-        case .exam: return "考试"
-        }
-    }
-}
-
-private let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
-
-private let courseColors: [Color] = [
-    Color(0xFF3B82C4), Color(0xFF17A673), Color(0xFFE08A1E), Color(0xFF8E5BD0),
-    Color(0xFFD9483B), Color(0xFF0E9AA7), Color(0xFFB0703C), Color(0xFF5A6B7C),
-]
-
 struct AcademicScreen: View {
-    @ObservedObject var vm: AppViewModel
-    @Environment(\.pal) private var pal
-    @State private var tab: AcademicTab = .timetable
-
     var body: some View {
-        VStack(spacing: 0) {
-            Segmented(labels: AcademicTab.allCases.map(\.label),
-                      selected: Binding(
-                        get: { tab.rawValue },
-                        set: { tab = AcademicTab(rawValue: $0) ?? .timetable }))
-                .onChange(of: tab) { _, t in
-                    switch t {
-                    case .timetable: break   // 课表由 TimetableView 按周自己拉
-                    case .grade: vm.loadGrades()
-                    case .exam: vm.loadExams()
-                    }
+        List {
+            Section {
+                NavigationLink(value: HomeScreen.Sub.timetable) {
+                    Label("课表", systemImage: "calendar")
                 }
-            Spacer().frame(height: 8)
-            Group {
-                switch tab {
-                case .timetable: TimetableView(vm: vm)
-                case .grade: GradeView(vm: vm)
-                case .exam: ExamView(vm: vm)
+                NavigationLink(value: HomeScreen.Sub.grades) {
+                    Label("成绩", systemImage: "graduationcap")
+                }
+                NavigationLink(value: HomeScreen.Sub.exams) {
+                    Label("考试", systemImage: "list.bullet.clipboard")
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(pal.bg.ignoresSafeArea())
+        .listStyle(.insetGrouped)
         .navigationTitle("教务")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-// MARK: - 课表
+private let weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
-private struct TimetableView: View {
+struct TimetableView: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var week = 0
+    @State private var day = CampusDate.weekdayIndex(.now)
+    @State private var overview: Ui<PortalWeek> = .idle
 
     var body: some View {
         Group {
-            switch vm.timetable {
-            case .ok(let w):
-                ScrollView {
-                    VStack(spacing: 0) {
-                        WeekPicker(week: w.week, startDate: w.startDate) { week = $0 }
-                        Spacer().frame(height: 6)
-                        if w.courses.isEmpty {
-                            EmptyBox(text: "第 \(w.week) 周没有课")
-                        } else {
-                            Grid(w: w)
-                        }
+            switch overview {
+            case .ok(let value):
+                agenda(value)
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        controls(value)
                     }
-                }
-                .refreshable { vm.loadTimetable(week) }
             case .idle, .loading:
-                Loading()
-            case .err(let m):
-                ErrorBox(message: m) { vm.loadTimetable(week) }
+                Loading(text: "正在读取课表…")
+            case .err(let message):
+                ErrorBox(message: message) { Task { await load(week) } }
             }
         }
-        .onAppear { vm.loadTimetable(week) }
-        .onChange(of: week) { _, w in vm.loadTimetable(w) }
-    }
-}
-
-private struct WeekPicker: View {
-    let week: Int
-    let startDate: String
-    let onPick: (Int) -> Void
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        HStack {
-            Button { if week > 1 { onPick(week - 1) } } label: {
-                Text("‹")
-                    .font(.system(size: 18))
-                    .foregroundStyle(pal.ink)
-                    .frame(width: 34, height: 34)
-                    .background(pal.fieldBg)
-                    .clipShape(RoundedRectangle(cornerRadius: Shape.s))
-            }
-            .pressable()
-            Spacer()
-            VStack(spacing: 2) {
-                Text("第 \(week) 周")
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(pal.ink)
-                Text("周一起 \(startDate)")
-                    .font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-            }
-            Spacer()
-            Button { if week < 20 { onPick(week + 1) } } label: {
-                Text("›")
-                    .font(.system(size: 18))
-                    .foregroundStyle(pal.ink)
-                    .frame(width: 34, height: 34)
-                    .background(pal.fieldBg)
-                    .clipShape(RoundedRectangle(cornerRadius: Shape.s))
-            }
-            .pressable()
-        }
-        .padding(.horizontal, 16)
-    }
-}
-
-private struct Grid: View {
-    let w: PortalWeek
-    @Environment(\.pal) private var pal
-
-    private static let unitH: CGFloat = 58
-
-    private var maxUnit: Int { w.courses.map(\.endUnit).max() ?? 8 }
-
-    private var colorOf: [String: Color] {
-        var seen: [String] = []
-        for c in w.courses where !seen.contains(c.name) { seen.append(c.name) }
-        var out: [String: Color] = [:]
-        for (i, n) in seen.enumerated() { out[n] = courseColors[i % courseColors.count] }
-        return out
-    }
-
-    private var sortedCourses: [PortalCourse] {
-        w.courses.sorted { a, b in
-            if a.weekday != b.weekday { return a.weekday < b.weekday }
-            return a.startUnit < b.startUnit
-        }
-    }
-
-    private func slotLabel(_ c: PortalCourse) -> String {
-        let day = (c.weekday >= 1 && c.weekday <= weekdays.count) ? weekdays[c.weekday - 1] : "?"
-        return "\(day) \(c.startUnit)-\(c.endUnit)节"
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Spacer().frame(width: 26, height: 26)
-                ForEach(weekdays, id: \.self) { d in
-                    Text(d)
-                        .font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 26)
+        .background(pal.bg.ignoresSafeArea())
+        .navigationTitle("课表")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("今天") {
+                    day = CampusDate.weekdayIndex(.now)
+                    week = 0
                 }
+                .disabled(week == 0 && day == CampusDate.weekdayIndex(.now))
             }
-            ThinDivider()
-            HStack(alignment: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    ForEach(1...maxUnit, id: \.self) { u in
-                        ZStack(alignment: .top) {
-                            Text("\(u)").font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                            if u - 1 < w.unitTimes.count {
-                                Text(w.unitTimes[u - 1])
-                                    .font(.system(size: 8)).foregroundStyle(pal.inkFaint)
-                                    .padding(.top, 30)
-                            }
-                        }
-                        .frame(width: 26, height: Grid.unitH)
+        }
+        .task(id: week) { await load(week) }
+        .onReceive(vm.$timetable) { phase in
+            if week == 0, let value = phase.value,
+               CampusDate.parseDay(value.startDate) == CampusDate.monday(containing: .now) {
+                overview = .ok(value)
+            }
+        }
+    }
+
+    private func load(_ selection: Int) async {
+        let hasContent = overview.value != nil
+        if !hasContent { overview = .loading }
+        do {
+            let result = try await vm.fetchTimetable(week: selection)
+            guard !Task.isCancelled, selection == week else { return }
+            overview = .ok(result)
+        } catch {
+            guard !Task.isCancelled, selection == week else { return }
+            overview = .err(error.localizedDescription)
+        }
+    }
+
+    private func controls(_ value: PortalWeek) -> some View {
+        let monday = CampusDate.parseDay(value.startDate)
+        return VStack(spacing: 6) {
+            HStack {
+                Button {
+                    week = value.week - 1
+                } label: {
+                    Label("上一周", systemImage: "chevron.left")
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                }
+                .disabled(value.week <= 1)
+                Spacer(minLength: 4)
+                VStack(spacing: 3) {
+                    Text("第 \(value.week) 周").font(.headline)
+                    if let monday {
+                        Text(CampusDate.Week(containing: monday).title)
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                ForEach(1...7, id: \.self) { day in
-                    VStack(spacing: 0) {
-                        ForEach(Array(dayCells(day).enumerated()), id: \.offset) { _, cell in
-                            if let c = cell.course {
-                                let col = colorOf[c.name] ?? courseColors[0]
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.name)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(pal.ink)
-                                        .lineSpacing(2)
-                                        .lineLimit(4)
-                                    Text(c.place)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(pal.inkSub)
-                                        .lineLimit(2)
-                                    Text("\(c.startUnit)-\(c.endUnit)节")
-                                        .font(.system(size: 9)).foregroundStyle(pal.inkFaint)
-                                    Spacer(minLength: 0)
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 4)
+                Button {
+                    week = value.week + 1
+                } label: {
+                    Label("下一周", systemImage: "chevron.right")
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                }
+                .disabled(value.week >= 20)
+            }
+            .buttonStyle(.borderless)
+            if typeSize.isAccessibilitySize {
+                Picker("查看日期", selection: $day) {
+                    Text("整周").tag(0)
+                    ForEach(1...7, id: \.self) { index in
+                        Text(weekdays[index - 1]).tag(index)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: 3) {
+                    ForEach(1...7, id: \.self) { index in
+                        dayButton(index, monday: monday)
+                    }
+                }
+                HStack {
+                    Button(day == 0 ? "整周已选" : "查看整周") { day = 0 }
+                        .disabled(day == 0)
+                        .frame(minHeight: 44)
+                    Spacer()
+                    if day != 0 {
+                        Text(weekdays[day - 1]).foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 5)
+            }
+        }
+        .screenContent(maxWidth: 640)
+        .background(.bar)
+    }
+
+    private func dayButton(_ index: Int, monday: Date?) -> some View {
+        let date = monday.map { CampusDate.addingDays(index - 1, to: $0) }
+        let today = date.map { CampusDate.key($0) == CampusDate.key(.now) } ?? false
+        let selected = day == index
+        return Button { day = index } label: {
+            VStack(spacing: 3) {
+                Text(weekdays[index - 1]).font(.caption)
+                if let date {
+                    Text("\(CampusDate.calendar.component(.day, from: date))")
+                        .font(.subheadline.weight(today || selected ? .semibold : .regular))
+                        .monospacedDigit()
+                }
+            }
+            .foregroundStyle(selected ? pal.onAccent : (today ? pal.accent : pal.ink))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(selected ? pal.accent : (today ? pal.accentSoft : .clear),
+                        in: RoundedRectangle(cornerRadius: Shape.s))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(date.map { "\(weekdays[index - 1]) \(CampusDate.short($0))" } ?? weekdays[index - 1])
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func agenda(_ value: PortalWeek) -> some View {
+        let days = day == 0 ? Array(1...7) : [day]
+        let visible = value.courses.filter { days.contains($0.weekday) }
+        return List {
+            if visible.isEmpty {
+                Section {
+                    ContentUnavailableView(day == 0 ? "本周没有课" : "这天没有课",
+                                           systemImage: "calendar")
+                }
+            } else {
+                ForEach(days, id: \.self) { index in
+                    let courses = visible.filter { $0.weekday == index }.sorted {
+                        ($0.startUnit, $0.endUnit, $0.name) < ($1.startUnit, $1.endUnit, $1.name)
+                    }
+                    if !courses.isEmpty {
+                        Section {
+                            ForEach(Array(courses.enumerated()), id: \.offset) { _, course in
+                                NavigationLink {
+                                    CourseDetails(course: course, times: value.unitTimes)
+                                } label: {
+                                    AgendaCourseRow(course: course, times: value.unitTimes)
                                 }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                .padding(5)
-                                .background(col.opacity(0.14))
-                                .clipShape(RoundedRectangle(cornerRadius: 7))
-                                .padding(1.5)
-                                .frame(height: Grid.unitH * CGFloat(cell.span))
-                            } else {
-                                Color.clear
-                                    .frame(height: Grid.unitH * CGFloat(cell.span))
-                                    .padding(1.5)
+                            }
+                        } header: {
+                            if day == 0 {
+                                if let monday = CampusDate.parseDay(value.startDate) {
+                                    Text("\(weekdays[index - 1]) · \(CampusDate.short(CampusDate.addingDays(index - 1, to: monday)))")
+                                } else {
+                                    Text(weekdays[index - 1])
+                                }
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity)
                 }
             }
-            Spacer().frame(height: 10)
-            // 底部明细：老师 / 周次 / 类型
-            VStack(spacing: 0) {
-                ForEach(Array(sortedCourses.enumerated()), id: \.offset) { _, c in
-                    HStack(spacing: 0) {
-                        Text(slotLabel(c))
-                            .font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                            .frame(width: 64, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(c.name).font(.system(size: 13)).foregroundStyle(pal.ink)
-                            Text("\(c.place) · \(c.teacher)")
-                                .font(.system(size: 11)).foregroundStyle(pal.inkSub)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(c.weeks).font(.system(size: 10)).foregroundStyle(pal.inkFaint)
-                    }
-                    .padding(.vertical, 5)
-                }
-            }
-            .padding(.horizontal, 8)
         }
-        .padding(.horizontal, 8)
-    }
-
-    /// 跨节次的课整块占 span 格；被占掉的节次不再单独画空格子
-    private func dayCells(_ day: Int) -> [(course: PortalCourse?, span: Int)] {
-        var out: [(PortalCourse?, Int)] = []
-        var u = 1
-        while u <= maxUnit {
-            let c = w.courses.first { $0.weekday == day && $0.startUnit == u }
-            let span = min(c.map { $0.endUnit - $0.startUnit + 1 } ?? 1, maxUnit - u + 1)
-            out.append((c, max(1, span)))
-            u += span
+        .listStyle(.insetGrouped)
+        .refreshable {
+            if week == 0 { vm.refreshTimetable() }
+            await load(week)
         }
-        return out
     }
 }
 
-// MARK: - 成绩
+private func units(_ course: PortalCourse) -> String {
+    course.startUnit == course.endUnit ? "第 \(course.startUnit) 节" : "第 \(course.startUnit)–\(course.endUnit) 节"
+}
 
-private struct GradeView: View {
+private func startTime(_ course: PortalCourse, _ times: [String]) -> String? {
+    times.indices.contains(course.startUnit - 1) ? times[course.startUnit - 1] : nil
+}
+
+private struct AgendaCourseRow: View {
+    let course: PortalCourse
+    let times: [String]
+    @Environment(\.pal) private var pal
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        layout {
+            VStack(alignment: .leading, spacing: 3) {
+                if let time = startTime(course, times) {
+                    Text(time).font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(pal.accent)
+                }
+                Text(units(course)).font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(minWidth: typeSize.isAccessibilitySize ? nil : 72, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(course.name).font(.headline)
+                if !course.place.isEmpty {
+                    Label(course.place, systemImage: "mappin.and.ellipse")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                if !course.teacher.isEmpty {
+                    Label(course.teacher, systemImage: "person")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct CourseDetails: View {
+    let course: PortalCourse
+    let times: [String]
+
+    var body: some View {
+        List {
+            Section {
+                Text(course.name).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if (1...7).contains(course.weekday) {
+                    LabeledContent("星期", value: weekdays[course.weekday - 1])
+                }
+                LabeledContent("节次", value: units(course))
+                if let time = startTime(course, times) { LabeledContent("开始时间", value: time) }
+                if !course.place.isEmpty { LabeledContent("上课地点", value: course.place) }
+                if !course.campus.isEmpty { LabeledContent("校区", value: course.campus) }
+                if !course.teacher.isEmpty { LabeledContent("教师", value: course.teacher) }
+                if !course.weeks.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("排课周次").font(.footnote).foregroundStyle(.secondary)
+                        Text(course.weeks.replacingOccurrences(of: ",", with: "、"))
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("课程详情")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct GradeView: View {
     @ObservedObject var vm: AppViewModel
 
     private func grouped(_ list: [Grade]) -> [(String, [Grade])] {
@@ -269,30 +298,36 @@ private struct GradeView: View {
     }
 
     var body: some View {
-        switch vm.grades {
-        case .ok(let list):
-            ScrollView {
-                VStack(spacing: 12) {
-                    ForEach(grouped(list), id: \.0) { sem, gs in
-                        SectionCard {
-                            CardTitle(text: sem, trailing: "\(gs.count) 门")
-                            Spacer().frame(height: 4)
-                            ForEach(Array(gs.enumerated()), id: \.offset) { i, g in
-                                if i > 0 { ThinDivider() }
-                                GradeRow(g: g)
+        Group {
+            switch vm.grades {
+            case .ok(let list):
+                if list.isEmpty {
+                    EmptyBox(text: "暂无成绩")
+                } else {
+                    List {
+                        ForEach(grouped(list), id: \.0) { semester, grades in
+                            Section {
+                                ForEach(Array(grades.enumerated()), id: \.offset) { _, grade in
+                                    GradeRow(g: grade)
+                                }
+                            } header: {
+                                CardTitle(text: semester, trailing: "\(grades.count) 门")
+                                    .textCase(nil)
                             }
                         }
                     }
+                    .listStyle(.insetGrouped)
+                    .refreshable { vm.loadGrades() }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
+            case .idle, .loading:
+                Loading()
+            case .err(let m):
+                ErrorBox(message: m) { vm.loadGrades() }
             }
-            .refreshable { vm.loadGrades() }
-        case .idle, .loading:
-            Loading()
-        case .err(let m):
-            ErrorBox(message: m) { vm.loadGrades() }
         }
+        .navigationTitle("成绩")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if case .idle = vm.grades { vm.loadGrades() } }
     }
 }
 
@@ -322,9 +357,9 @@ private struct GradeRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(g.courseName + (g.minorCourseName.isEmpty ? "" : " · \(g.minorCourseName)"))
-                        .font(.system(size: 14)).foregroundStyle(pal.ink)
+                        .font(.subheadline).foregroundStyle(pal.ink)
                     if let t = tag {
-                        Text(t).font(.system(size: 10, weight: .medium))
+                        Text(t).font(.caption2.weight(.medium))
                             .foregroundStyle(pal.warn)
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .background(pal.warn.opacity(0.14))
@@ -332,71 +367,104 @@ private struct GradeRow: View {
                     }
                 }
                 Text("\(g.courseProperty.isEmpty ? g.courseType : g.courseProperty) · \(g.credits) 学分")
-                    .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
+                    .font(.footnote).foregroundStyle(pal.inkFaint)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(g.gaGrade.isEmpty ? "--" : g.gaGrade)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(failed ? pal.bad : pal.ok)
-                Text("绩点 \(g.gp)").font(.system(size: 11)).foregroundStyle(pal.inkFaint)
+                Text("绩点 \(g.gp)").font(.caption).foregroundStyle(pal.inkFaint)
             }
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 3)
     }
 }
 
 // MARK: - 考试
 
-private struct ExamView: View {
+struct ExamView: View {
     @ObservedObject var vm: AppViewModel
 
     var body: some View {
-        switch vm.exams {
-        case .ok(let list):
-            if list.isEmpty {
-                EmptyBox(text: "没有考试安排")
-            } else {
-                ScrollView {
-                    VStack(spacing: 10) {
-                        ForEach(Array(list.enumerated()), id: \.offset) { _, e in
-                            ExamCard(e: e)
+        Group {
+            switch vm.exams {
+            case .ok(let list):
+                if list.isEmpty {
+                    EmptyBox(text: "没有考试安排")
+                } else {
+                    List {
+                        Section("考试安排") {
+                            ForEach(Array(list.enumerated()), id: \.offset) { _, exam in
+                                NavigationLink {
+                                    ExamDetailView(exam: exam)
+                                } label: {
+                                    ExamRow(e: exam)
+                                }
+                            }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+                    .listStyle(.insetGrouped)
+                    .refreshable { vm.loadExams() }
                 }
-                .refreshable { vm.loadExams() }
+            case .idle, .loading:
+                Loading()
+            case .err(let m):
+                ErrorBox(message: m) { vm.loadExams() }
             }
-        case .idle, .loading:
-            Loading()
-        case .err(let m):
-            ErrorBox(message: m) { vm.loadExams() }
         }
+        .navigationTitle("考试")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if case .idle = vm.exams { vm.loadExams() } }
     }
 }
 
-private struct ExamCard: View {
+private struct ExamRow: View {
     let e: Exam
     @Environment(\.pal) private var pal
 
     var body: some View {
         let done = e.state.contains("已结束")
-        SectionCard {
-            HStack {
-                Text(e.course.components(separatedBy: " -->").first?
-                        .trimmingCharacters(in: .whitespaces) ?? e.course)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(pal.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(e.state)
-                    .font(.system(size: 11))
-                    .foregroundStyle(done ? pal.inkFaint : pal.ok)
+        VStack(alignment: .leading, spacing: 5) {
+            LabeledContent {
+                Text(e.state).font(.footnote).foregroundStyle(done ? pal.inkFaint : pal.ok)
+            } label: {
+                Text(e.displayCourse)
+                    .font(.subheadline.weight(.semibold))
             }
-            Spacer().frame(height: 8)
-            Text(e.timePlace).font(.system(size: 13)).foregroundStyle(pal.inkSub)
-            Spacer().frame(height: 4)
-            Text("确认状态：\(e.confirmed)").font(.system(size: 12)).foregroundStyle(pal.inkFaint)
+            Text(e.timePlace).font(.subheadline).foregroundStyle(.secondary)
+            Text("确认状态：\(e.confirmed)").font(.footnote).foregroundStyle(.secondary)
         }
+        .padding(.vertical, 4)
+    }
+}
+
+struct ExamDetailView: View {
+    let exam: Exam
+
+    var body: some View {
+        List {
+            Section {
+                Text(exam.displayCourse).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if !exam.timePlace.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("时间与地点").font(.footnote).foregroundStyle(.secondary)
+                        Text(exam.timePlace)
+                    }
+                }
+                if !exam.state.isEmpty { LabeledContent("考试状态", value: exam.state) }
+                if !exam.confirmed.isEmpty { LabeledContent("确认状态", value: exam.confirmed) }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("考试详情")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+extension Exam {
+    var displayCourse: String {
+        course.components(separatedBy: " -->").first?
+            .trimmingCharacters(in: .whitespaces) ?? course
     }
 }

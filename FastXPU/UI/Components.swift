@@ -4,14 +4,15 @@ import SwiftUI
 
 /// 统一按压反馈：按下缩到 0.97 并变淡，抬起回弹；同时出官方触感
 struct PressableStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var scale: CGFloat = 0.97
     var feedback: SensoryFeedback = .impact(weight: .light, intensity: 0.6)
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
             .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
             .sensoryFeedback(feedback, trigger: configuration.isPressed)
     }
 }
@@ -26,6 +27,7 @@ extension View {
 // MARK: - 骨架屏（官方 redacted + 扫光）
 
 struct SkeletonModifier: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let active: Bool
     @State private var x: CGFloat = -1
 
@@ -43,6 +45,7 @@ struct SkeletonModifier: ViewModifier {
                     .allowsHitTesting(false)
                 }
                 .onAppear {
+                    guard !reduceMotion else { return }
                     withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { x = 1 }
                 }
         } else {
@@ -125,19 +128,17 @@ extension View {
 
 // MARK: - 卡片与行
 
-/// 分组卡片：细描边、无阴影，层级靠留白和描边区分
+/// 分组页面中的内容容器。
 struct SectionCard<Content: View>: View {
     @Environment(\.pal) private var pal
-    var padding: CGFloat = 16
+    var padding: CGFloat = 14
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content() }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(padding)
-            .background(pal.surface)
-            .overlay(RoundedRectangle(cornerRadius: Shape.m).stroke(pal.divider, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: Shape.m))
+            .background(pal.surface, in: RoundedRectangle(cornerRadius: Shape.m))
     }
 }
 
@@ -147,11 +148,12 @@ struct CardTitle: View {
     var trailing: String? = nil
 
     var body: some View {
-        HStack {
-            Text(text).font(.system(size: 15, weight: .medium)).foregroundStyle(pal.ink)
-            Spacer()
+        HStack(alignment: .firstTextBaseline) {
+            Text(text).font(.headline).foregroundStyle(pal.ink)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
             if let trailing {
-                Text(trailing).font(.system(size: 12)).foregroundStyle(pal.inkFaint)
+                Text(trailing).font(.footnote).foregroundStyle(pal.inkSub)
             }
         }
     }
@@ -160,24 +162,31 @@ struct CardTitle: View {
 /// 紧凑列表行：左标签右值，整行可点；最小高度 44 保证点得中
 struct Row2: View {
     @Environment(\.pal) private var pal
+    @Environment(\.dynamicTypeSize) private var typeSize
     let label: String
     let value: String
     var valueColor: Color?
     var onClick: (() -> Void)? = nil
 
     var body: some View {
-        let row = HStack(alignment: .center, spacing: 0) {
-            Text(label)
-                .font(.system(size: 14))
-                .foregroundStyle(pal.inkSub)
-                .frame(width: 96, alignment: .leading)
-            Text(value)
-                .font(.system(size: 14))
-                .foregroundStyle(valueColor ?? pal.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
+        let row = layout {
+            Text(label).font(.subheadline).foregroundStyle(pal.inkSub)
+                .layoutPriority(1)
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
+            Text(value).font(.subheadline).foregroundStyle(valueColor ?? pal.ink)
+                .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
+            if onClick != nil && !typeSize.isAccessibilitySize {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
         }
-        .frame(minHeight: 44)
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
         .contentShape(Rectangle())
 
         if let onClick {
@@ -191,13 +200,13 @@ struct Row2: View {
 struct ThinDivider: View {
     @Environment(\.pal) private var pal
     var body: some View {
-        Rectangle().fill(pal.divider).frame(height: 1)
+        Divider()
     }
 }
 
 // MARK: - 按钮
 
-/// 主按钮：48 高
+/// 页面主要操作。
 struct PrimaryButton: View {
     @Environment(\.pal) private var pal
     let text: String
@@ -213,19 +222,17 @@ struct PrimaryButton: View {
     var body: some View {
         Button(action: action) {
             Text(text)
-                .font(.system(size: 14, weight: .medium))
+                .font(.body.weight(.semibold))
                 .foregroundStyle(pal.onAccent)
                 .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .background(enabled ? pal.accent : pal.accent.opacity(0.4))
-                .clipShape(RoundedRectangle(cornerRadius: Shape.s))
         }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
         .disabled(!enabled)
-        .pressable(.impact(weight: .medium, intensity: 0.7))
     }
 }
 
-/// 次按钮：描边按钮，48 高
+/// 页面次要操作。
 struct GhostButton: View {
     @Environment(\.pal) private var pal
     let text: String
@@ -241,14 +248,12 @@ struct GhostButton: View {
     var body: some View {
         Button(action: action) {
             Text(text)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(pal.ink)
+                .font(.body.weight(.medium))
                 .frame(maxWidth: .infinity)
-                .frame(height: 48)
-                .overlay(RoundedRectangle(cornerRadius: Shape.s).stroke(pal.divider, lineWidth: 1))
         }
+        .buttonStyle(.bordered)
+        .controlSize(.large)
         .disabled(!enabled)
-        .pressable()
     }
 }
 
@@ -259,10 +264,9 @@ struct Loading: View {
     var text: String = "加载中…"
 
     var body: some View {
-        VStack(spacing: 12) {
-            ProgressView().tint(pal.accent)
-            Text(text).font(.system(size: 12)).foregroundStyle(pal.inkSub)
-        }
+        ProgressView(text)
+            .font(.footnote)
+            .foregroundStyle(pal.inkSub)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -303,13 +307,30 @@ struct Stat: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .bottom, spacing: 4) {
-                Text(value).font(.system(size: 24, weight: .semibold)).foregroundStyle(pal.ink)
+                Text(value).font(.title2.weight(.semibold)).monospacedDigit().foregroundStyle(pal.ink)
+                    .minimumScaleFactor(0.65)
+                    .lineLimit(1)
                 if !unit.isEmpty {
-                    Text(unit).font(.system(size: 12)).foregroundStyle(pal.inkSub).padding(.bottom, 4)
+                    Text(unit).font(.caption).foregroundStyle(pal.inkSub)
                 }
             }
-            Text(label).font(.system(size: 12)).foregroundStyle(pal.inkSub)
+            Text(label).font(.footnote).foregroundStyle(pal.inkSub)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 小屏维持横向读数，无障碍大字号改为纵向排列。
+struct MetricRow<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        layout { content }
     }
 }
 

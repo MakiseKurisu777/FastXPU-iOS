@@ -132,11 +132,11 @@ final class PortalApi {
     }
 
     /// 取某一周课表。week<=0 表示当前周。学期起始周一 = 本周一 - (当前周-1)*7。
-    func week(_ week: Int = 0) async throws -> PortalWeek {
+    func week(_ week: Int = 0, includeCourses: Bool = true) async throws -> PortalWeek {
         let cur = max(1, try await currentWeek())
         let target = week <= 0 ? cur : week
         var monday = PortalApi.mondayOfThisWeek()
-        monday = Calendar.current.date(byAdding: .day, value: (target - cur) * 7, to: monday) ?? monday
+        monday = CampusDate.addingDays((target - cur) * 7, to: monday)
         let start = PortalApi.fmt(monday)
         let times = (try? await unitTimes()) ?? []
         return PortalWeek(
@@ -144,7 +144,7 @@ final class PortalApi {
             weekName: "第 \(target) 周",
             startDate: start,
             unitTimes: times,
-            courses: try await courses(startDate: start)
+            courses: includeCourses ? try await courses(startDate: start) : []
         )
     }
 
@@ -191,24 +191,11 @@ final class PortalApi {
 
     // MARK: - 工具
 
-    static func today() -> String { fmt(Date()) }
+    static func today() -> String { CampusDate.key(.now) }
 
-    static func mondayOfThisWeek() -> Date {
-        var c = Calendar.current
-        c.firstWeekday = 2
-        let d = c.component(.weekday, from: Date())
-        let diff = (d == 1) ? -6 : (2 - d)
-        let base = c.date(byAdding: .day, value: diff, to: Date()) ?? Date()
-        return c.startOfDay(for: base)
-    }
+    static func mondayOfThisWeek() -> Date { CampusDate.monday(containing: .now) }
 
-    static func fmt(_ d: Date) -> String {
-        let c = Calendar.current
-        return String(format: "%04d-%02d-%02d",
-                      c.component(.year, from: d),
-                      c.component(.month, from: d),
-                      c.component(.day, from: d))
-    }
+    static func fmt(_ d: Date) -> String { CampusDate.key(d) }
 
     static func cnNum(_ s: String) -> Int {
         guard let re = try? NSRegularExpression(pattern: "第([零一二三四五六七八九十百]+)周"),

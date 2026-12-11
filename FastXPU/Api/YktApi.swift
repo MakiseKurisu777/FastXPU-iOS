@@ -31,6 +31,11 @@ struct Trade: Equatable, Codable {
     var journo: String
 }
 
+struct TradeHistory: Codable {
+    let rows: [Trade]
+    let isComplete: Bool
+}
+
 struct RechargeAmt {
     var id: String
     var amt: String
@@ -55,43 +60,77 @@ struct Notice {
 @MainActor
 final class YktApi {
 
-    private let portalAt: String
-    private let http = Http()
-    private var token: String = ""
+    private var portalAt: String
+    private let rememberedAccount: String?
+    private let http = Http(cardMetrics: true)
+    private var cardSession: CardSession?
     /// 单飞：并发请求共用同一次登录，避免 N 个加载各走一遍 SSO
-    private var tokenTask: Task<String, Error>?
+    private var tokenTask: Task<CardSession, Error>?
 
-    init(portalAt: String) { self.portalAt = portalAt }
-
-    /// 走 SSO 换一卡通 token。app 参数决定入口：campusCode 付款码 / tradeRecord 消费 / recharge 充值
-    /// force 用于服务端会话失效时强制重登（清 token 和 target 的 cookie）
-    func ensureToken(app: String = "campusCode", force: Bool = false) async throws -> String {
-        if force {
-            token = ""
-            tokenTask = nil
-            http.cookies.clear()
-        }
-        if !token.isEmpty { return token }
-        if let t = tokenTask { return try await t.value }
-        let task = Task { try await self.fetchToken(app: app) }
-        tokenTask = task
-        do {
-            let v = try await task.value
-            token = v
-            tokenTask = nil
-            return v
-        } catch {
-            tokenTask = nil
-            throw error
-        }
+    init(portalAt: String, rememberedAccount: String? = nil, restored: CardSession? = nil) {
+        self.portalAt = portalAt
+        self.rememberedAccount = rememberedAccount
+        cardSession = restored
     }
 
-    private func fetchToken(app: String) async throws -> String {
-        let entry = "\(Const.ykt)/server/auth/host/open?host=31&org=2&mer=0&app=\(app)"
-        let finalUrl = try await Portal.sso(portalAt, entry: entry, target: http)
-        guard let tid = Portal.match(finalUrl, "[?&]tid=([^&]+)") else {
-            throw XpuError("SSO 未拿到 tid: \(String(finalUrl.prefix(160)))")
+    func updatePortalSession(_ token: String) { portalAt = token }
+
+    private func ensureToken(replacing rejectedToken: String? = nil) async throws -> String {
+        if let session = cardSession {
+            let expired = session.expiresAt.map { $0.timeIntervalSinceNow <= 0 } ?? false
+            if session.accessToken != rejectedToken, !expired { return session.accessToken }
+            cardSession = nil
+            http.cookies.clear()
+            if let rememberedAccount { CardSessionStore.remove(account: rememberedAccount) }
         }
+        if let tokenTask { return try await tokenTask.value.accessToken }
+        guard !portalAt.isEmpty else { throw XpuError("正在重新登录校园账号") }
+        let task = Task {
+            let fresh = try await self.fetchToken()
+            try Task.checkCancellation()
+            self.cardSession = fresh
+            if let account = self.rememberedAccount { CardSessionStore.save(fresh, account: account) }
+            return fresh
+        }
+        tokenTask = task
+        defer { tokenTask = nil }
+        return try await task.value.accessToken
+    }
+
+    private func fetchToken() async throws -> CardSession {
+        let started = ContinuousClock.now
+        let entry = "\(Const.ykt)/server/auth/host/open?host=31&org=2&mer=0&app=campusCode"
+        let host = URL(string: Const.ykt)?.host
+        var skippedLanding = false
+        // 官方入口在 302 已带回 tid；原生只需用 tid 换会话，无需下载页面。
+        let finalUrl = try await Portal.sso(portalAt, entry: entry, target: http) { url in
+            guard url.scheme == "https", url.host == host, url.path.isEmpty || url.path == "/" else { return false }
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+            skippedLanding = query?.first(where: { $0.name == "singleAppId" })?.value == "campusCode"
+                && query?.contains(where: { $0.name == "tid" && !($0.value ?? "").isEmpty }) == true
+            return skippedLanding
+        }
+        if let access = try await exchangeTicket(at: finalUrl) {
+            LogStore.i("一卡通会话就绪：\(started.duration(to: .now))")
+            return access
+        }
+        // 服务器若要求完整落地，重新走常规 SSO 后再换票。
+        guard skippedLanding else { throw XpuError("学校未签发一卡通会话") }
+        http.cookies.clear()
+        let landed = try await Portal.sso(portalAt, entry: entry, target: http)
+        guard let access = try await exchangeTicket(at: landed) else { throw XpuError("学校未签发一卡通会话") }
+        LogStore.i("一卡通会话就绪（常规落地）：\(started.duration(to: .now))")
+        return access
+    }
+
+    func cancelAuthentication() { tokenTask?.cancel() }
+
+    private func exchangeTicket(at finalURL: String) async throws -> CardSession? {
+        let query = URLComponents(string: finalURL)?.queryItems
+        guard let tid = query?.first(where: { $0.name == "tid" })?.value, !tid.isEmpty else {
+            throw XpuError("学校未返回一卡通业务票据")
+        }
+        let issuedAt = Date()
         let r = try await http.postJson(
             "\(Const.yktApi)/auth/getToken",
             json: JO.stringify(["tid": tid]),
@@ -99,13 +138,14 @@ final class YktApi {
         )
         let j = JO.parse(r.body) ?? JO(nil)
         let rd = j.objOrNil("resultData") ?? j.objOrNil("data")
-        guard let rd, !rd.str("accessToken").isEmpty else {
-            throw XpuError("未拿到一卡通 token: \(String(r.body.prefix(300)))")
-        }
-        return rd.str("accessToken")
+        guard let rd, !rd.str("accessToken").isEmpty else { return nil }
+        // 学校付款页把 accessTokenExpire 按秒使用。缺少时限时仅复用本次进程的会话。
+        let duration = rd.dbl("accessTokenExpire")
+        let expiry = duration.isFinite && duration > 0 ? issuedAt.addingTimeInterval(duration) : nil
+        return CardSession(accessToken: rd.str("accessToken"), expiresAt: expiry)
     }
 
-    private func headers() -> [String: String] {
+    private func headers(token: String) -> [String: String] {
         [
             "Authorization": token,
             "V8-Language": "zh-CN",
@@ -117,11 +157,7 @@ final class YktApi {
 
     /// 统一 POST。响应没有 success 但有 data 时，data 是 base64 SM4 密文。
     private func post(_ path: String, payload: [String: Any] = [:]) async throws -> JO {
-        var r = try await postOnce(path, payload: payload, forceLogin: false)
-        if YktApi.sessionExpired(r) {
-            LogStore.w("一卡通 \(path) -> HTTP \(r.code) 空 body/会话失效，重登后重试")
-            r = try await postOnce(path, payload: payload, forceLogin: true)
-        }
+        let r = try await postWithSession(path, payload: payload)
         if r.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw XpuError("空响应: \(path)")
         }
@@ -141,22 +177,24 @@ final class YktApi {
     private static func sessionExpired(_ r: Resp) -> Bool {
         if r.code == 401 || r.code == 403 { return true }
         let body = r.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        return body.isEmpty || body.contains("\"code\":401") || body.contains("\"code\":403")
+        let code = JO.parse(body)?.int("code")
+        return body.isEmpty || code == 401 || code == 403
     }
 
-    private func postOnce(_ path: String, payload: [String: Any], forceLogin: Bool) async throws -> Resp {
-        _ = try await ensureToken(force: forceLogin)
-        // 一卡通的 POST 全是只读查询，网络抖动重试一次没有副作用
-        return try await http.postJson(Const.yktApi + path, json: JO.stringify(payload),
-                                       headers: headers(), retries: 1)
+    private func postWithSession(_ path: String, payload: [String: Any]) async throws -> Resp {
+        let used = try await ensureToken()
+        let url = Const.yktApi + path
+        let body = JO.stringify(payload)
+        let timeout: TimeInterval? = path == "/virtualCard/qrcodeOnline" ? 8 : nil
+        let first = try await http.postJson(url, json: body, headers: headers(token: used), retries: 1, timeout: timeout)
+        guard Self.sessionExpired(first) else { return first }
+        LogStore.w("一卡通 \(path) -> HTTP \(first.code) 会话失效，重登后重试")
+        let renewed = try await ensureToken(replacing: used)
+        return try await http.postJson(url, json: body, headers: headers(token: renewed), retries: 1, timeout: timeout)
     }
 
     private func postArray(_ path: String, payload: [String: Any] = [:]) async throws -> [JO] {
-        var r = try await postOnce(path, payload: payload, forceLogin: false)
-        if YktApi.sessionExpired(r) {
-            LogStore.w("一卡通 \(path) -> HTTP \(r.code) 空 body/会话失效，重登后重试")
-            r = try await postOnce(path, payload: payload, forceLogin: true)
-        }
+        let r = try await postWithSession(path, payload: payload)
         var j = JO.parse(r.body) ?? JO(nil)
         if !j.has("success"), j.has("data") {
             let dec = Crypto.sm4DecryptBase64(j.str("data"))
@@ -172,7 +210,9 @@ final class YktApi {
 
     func payCode() async throws -> PayCode {
         let o = try await post("/virtualCard/qrcodeOnline")
-        return PayCode(qrcode: o.str("qrcode"), balance: o.str("balance"),
+        let code = o.str("qrcode").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { throw XpuError("一卡通没有返回付款码，请重试") }
+        return PayCode(qrcode: code, balance: o.str("balance"),
                        idSerial: o.str("idSerial"), userName: o.str("userName"))
     }
 
@@ -197,97 +237,93 @@ final class YktApi {
 
     /// 流水。官方流水页是「按自然月切片 + 月内分页」：pageSize=30、tradeType=11、pageNo 递增。
     /// 直接传长区间服务端只按 pageSize 截断（旧接口固定 30 条），所以这里必须按月查。
-    func trades(from: String, to: String, maxMonths: Int = 6) async throws -> [Trade] {
-        let segs = YktApi.monthSegments(from: from, to: to, maxMonths: maxMonths)
-        var out: [Trade] = []
+    func trades(from: String, to: String, maxMonths: Int = 6) async throws -> TradeHistory {
+        let segments = Self.monthSegments(from: from, to: to, maxMonths: maxMonths)
+        var rows: [Trade] = []
         var seen = Set<String>()
-        var ok = 0
-        for seg in segs {
+        var complete = !segments.isEmpty
+        var received = false
+        for segment in segments.reversed() {
+            try Task.checkCancellation()
             do {
-                let list = try await monthPage(seg.from, seg.to)
-                ok += 1
-                for t in list where seen.insert(t.journo + "|" + t.date + "|" + t.amt).inserted {
-                    out.append(t)
+                let month = try await monthPage(segment.from, segment.to)
+                received = true
+                complete = complete && month.isComplete
+                for entry in month.rows where seen.insert(entry.journo + "|" + entry.date + "|" + entry.amt).inserted {
+                    rows.append(entry)
                 }
-                LogStore.i("流水 \(seg.label)：\(list.count) 条，累计 \(out.count)")
             } catch {
-                LogStore.w("流水 \(seg.label) 失败: \(error.localizedDescription)")
+                try Task.checkCancellation()
+                complete = false
+                LogStore.w("流水 \(segment.label) 加载失败：\(error.localizedDescription)")
             }
         }
-        if ok == 0 {
-            // 一个月都拿不到才回退老接口（固定 30 条）
-            let arr = try await postArray("/user/tradeList", payload: [
+        if !received {
+            // 旧接口固定返回最多约一页，可用于浏览流水，但不能保证覆盖请求范围。
+            let old = try await postArray("/user/tradeList", payload: [
                 "fromDate": from, "toDate": to, "tradeType": "1,2,3",
             ])
-            LogStore.w("分月流水全失败，回退 /user/tradeList：\(arr.count) 条")
-            return arr.map { YktApi.parseTrade($0) }
+            return TradeHistory(rows: old.map(Self.parseTrade), isComplete: false)
         }
-        return out.sorted { $0.date > $1.date }
+        return TradeHistory(rows: rows.sorted { $0.date > $1.date }, isComplete: complete)
     }
 
-    /// 一个月内翻页：先走官方账单口径（有 totalpage，翻得干净），拿不到再走流水页口径
-    private func monthPage(_ from: String, _ to: String, maxPages: Int = 10) async throws -> [Trade] {
-        let billed = try await billPage(from, to)
-        if !billed.isEmpty { return billed }
-        return try await flowPage(from, to, maxPages: maxPages)
+    private func monthPage(_ from: String, _ to: String) async throws -> TradeHistory {
+        let bill = try? await billPage(from, to)
+        try Task.checkCancellation()
+        if let bill, !bill.rows.isEmpty, bill.isComplete { return bill }
+
+        let flow = try? await flowPage(from, to)
+        try Task.checkCancellation()
+        if let flow, !flow.rows.isEmpty, flow.isComplete { return flow }
+        if let bill, !bill.rows.isEmpty { return bill }
+        if let flow, !flow.rows.isEmpty { return flow }
+        if let bill, bill.isComplete { return bill }
+        if let flow { return flow }
+        throw XpuError("学校未返回可用的消费流水")
     }
 
-    /// 流水页口径：pageSize=30、tradeType=11、pageNo 从 0 开始（官方就是 0）
-    private func flowPage(_ from: String, _ to: String, maxPages: Int = 10) async throws -> [Trade] {
-        var out: [Trade] = []
-        for p in 0..<maxPages {
-            let r = try await rawPost("/user/systemMTradeListByPage", payload: [
-                "pageSize": "30", "tradeType": "11",
-                "fromDate": from, "toDate": to, "pageNo": "\(p)",
+    /// 流水页从第 0 页开始。没有下一页后，才把这一段当作完整记录。
+    private func flowPage(_ from: String, _ to: String, maxPages: Int = 10) async throws -> TradeHistory {
+        var rows: [Trade] = []
+        for page in 0..<maxPages {
+            let response = try await rawPost("/user/systemMTradeListByPage", payload: [
+                "pageSize": "30", "tradeType": "11", "fromDate": from, "toDate": to, "pageNo": "\(page)",
             ])
-            guard let rows = YktApi.rows(r.body) else {
-                LogStore.w("流水页解析失败（\(from) pageNo \(p)）：\(r.body.prefix(300))")
-                break
+            guard 200..<300 ~= response.code, let pageRows = Self.rows(response.body) else {
+                throw XpuError("学校消费流水加载失败")
             }
-            if rows.isEmpty {
-                LogStore.w("流水页 \(from) pageNo \(p) 返回 0 条：\(r.body.prefix(300))")
-                break
+            rows.append(contentsOf: pageRows.map(Self.parseTrade))
+            if pageRows.count < 30 {
+                return TradeHistory(rows: rows, isComplete: true)
             }
-            out.append(contentsOf: rows.map { YktApi.parseTrade($0) })
-            if rows.count < 30 { break }
         }
-        return out
+        return TradeHistory(rows: rows, isComplete: false)
     }
 
-    /// 账单口径（mybill 交易页）：tradetype=-1 为全部，pageNumber 从 0 开始
-    private func billPage(_ from: String, _ to: String, maxPages: Int = 20) async throws -> [Trade] {
-        var out: [Trade] = []
-        var totalPage = -1
-        for p in 0..<maxPages {
-            let r = try await rawPost("/bllt/queryCardSelfTradeList", payload: [
-                "starttime": from, "endtime": to,
-                "tradetype": "-1", "pageNumber": "\(p)", "pageSize": "20",
+    /// 账单页带总页数，交易类型 -1 包含入账与扣款。
+    private func billPage(_ from: String, _ to: String, maxPages: Int = 20) async throws -> TradeHistory {
+        var rows: [Trade] = []
+        for page in 0..<maxPages {
+            let response = try await rawPost("/bllt/queryCardSelfTradeList", payload: [
+                "starttime": from, "endtime": to, "tradetype": "-1", "pageNumber": "\(page)", "pageSize": "20",
             ])
-            guard let payload = YktApi.payload(r.body) else {
-                LogStore.w("账单流水解析失败（\(from) 第 \(p) 页）：\(r.body.prefix(300))")
-                break
+            guard 200..<300 ~= response.code, let payload = Self.payload(response.body),
+                  payload.has("rows") || payload.has("list") else {
+                throw XpuError("学校消费账单加载失败")
             }
-            if totalPage < 0 { totalPage = payload.int("totalpage") }
-            let rows = payload.has("rows") ? payload.arr("rows") : payload.arr("list")
-            if rows.isEmpty, p == 0 {
-                LogStore.w("账单口径 \(from) 返回 0 条：\(r.body.prefix(300))")
+            let pageRows = payload.has("rows") ? payload.arr("rows") : payload.arr("list")
+            rows.append(contentsOf: pageRows.compactMap(Self.parseBillRow))
+            let total = payload.int("totalpage")
+            if pageRows.isEmpty || (total > 0 ? page + 1 >= total : pageRows.count < 20) {
+                return TradeHistory(rows: rows, isComplete: true)
             }
-            out.append(contentsOf: rows.compactMap { YktApi.parseBillRow($0) })
-            if rows.isEmpty || totalPage == 0 { break }
-            if totalPage > 0, p >= totalPage - 1 { break }
         }
-        if !out.isEmpty {
-            LogStore.i("bllt 账单口径 \(from)~\(to)：\(out.count) 条（\(totalPage) 页）")
-        }
-        return out
+        return TradeHistory(rows: rows, isComplete: false)
     }
 
     private func rawPost(_ path: String, payload: [String: Any]) async throws -> Resp {
-        var r = try await postOnce(path, payload: payload, forceLogin: false)
-        if YktApi.sessionExpired(r) {
-            r = try await postOnce(path, payload: payload, forceLogin: true)
-        }
-        return r
+        try await postWithSession(path, payload: payload)
     }
 
     /// 兼容三种外壳：{resultData:{...}} / {data:{...}} / 裸对象
@@ -327,13 +363,9 @@ final class YktApi {
 
     /// 把 [from, to] 切成自然月，最多 maxMonths 段（官方只提供近 6 个月）
     static func monthSegments(from: String, to: String, maxMonths: Int) -> [(label: String, from: String, to: String)] {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        let end = f.date(from: to) ?? Date()
-        let start = f.date(from: from) ?? end
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let end = CampusDate.parseDay(to) ?? .now
+        let start = CampusDate.parseDay(from) ?? end
+        let cal = CampusDate.calendar
         var months: [(String, String, String)] = []
         var cur = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
         let last = cal.date(from: cal.dateComponents([.year, .month], from: end)) ?? end
@@ -344,8 +376,8 @@ final class YktApi {
             let next = cal.date(byAdding: .month, value: 1, to: cur) ?? cur
             let mEnd = cal.date(byAdding: .day, value: -1, to: next) ?? next
             // 收口到用户选的区间内：ISO 日期串字典序即时间序
-            let s0 = max(f.string(from: mStart), from)
-            let e0 = min(f.string(from: mEnd), to)
+            let s0 = max(CampusDate.key(mStart), from)
+            let e0 = min(CampusDate.key(mEnd), to)
             months.append((label, s0, e0))
             cur = next
         }
@@ -355,9 +387,7 @@ final class YktApi {
 
     /// 付款/充值轮询用：只取当天第一页
     func latestTrades() async throws -> [Trade] {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        let d = f.string(from: Date())
+        let d = CampusDate.key(.now)
         let o = try await post("/user/systemMTradeListByPage", payload: [
             "pageSize": "30", "tradeType": "11",
             "fromDate": d, "toDate": d, "pageNo": "1",

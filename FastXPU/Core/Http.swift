@@ -111,11 +111,11 @@ final class CookieJar {
     func save(setCookieHeaders: [String], url: URL) {
         lock.lock(); defer { lock.unlock() }
         for line in setCookieHeaders {
-            guard var c = CookieJar.parse(line, url: url) else { continue }
+            guard let c = CookieJar.parse(line, url: url), let host = url.host?.lowercased(),
+                  host == c.domain || (!c.hostOnly && host.hasSuffix("." + c.domain)) else { continue }
             var list = store[c.domain] ?? []
             list.removeAll { $0.name == c.name && $0.domain == c.domain && $0.path == c.path }
-            if let e = c.expires, e <= Date() { continue }
-            list.append(c)
+            if c.expires.map({ $0 > Date() }) ?? true { list.append(c) }
             store[c.domain] = list
         }
     }
@@ -168,11 +168,34 @@ final class CookieJar {
 
 /// URLSession 不自动跟随重定向：SSO 要逐跳自己走。
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    let cardMetrics: Bool
+
+    init(cardMetrics: Bool) { self.cardMetrics = cardMetrics }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard cardMetrics, let path = task.originalRequest?.url?.path,
+              let step = metrics.transactionMetrics.last else { return }
+        let label: String
+        if path.hasSuffix("/virtualCard/qrcodeOnline") { label = "取码" }
+        else if path.hasSuffix("/auth/getToken") { label = "换会话" }
+        else { return }
+        let route = step.isCellular ? "蜂窝" : "非蜂窝"
+        let duration = Int(metrics.taskInterval.duration * 1000)
+        let wait: Int
+        if let sent = step.requestEndDate, let received = step.responseStartDate {
+            wait = Int(received.timeIntervalSince(sent) * 1000)
+        } else {
+            wait = -1
+        }
+        LogStore.d("一卡通 \(label)：\(route)，请求 \(duration)ms，服务首字节等待 \(wait)ms，复用连接 \(step.isReusedConnection)")
     }
 }
 
@@ -182,9 +205,7 @@ final class Http {
     let cookies: CookieJar
     private let followRedirects: Bool
     private let session: URLSession
-    private let delegate = NoRedirectDelegate()
-
-    init(jar: CookieJar = CookieJar(), followRedirects: Bool = true) {
+    init(jar: CookieJar = CookieJar(), followRedirects: Bool = true, cardMetrics: Bool = false) {
         cookies = jar
         self.followRedirects = followRedirects
         let cfg = URLSessionConfiguration.ephemeral
@@ -195,7 +216,7 @@ final class Http {
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldUsePipelining = false
         cfg.urlCache = nil
-        session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(cardMetrics: cardMetrics), delegateQueue: nil)
     }
 
     private static let jsonType = "application/json;charset=UTF-8"
@@ -207,9 +228,9 @@ final class Http {
     }
 
     func postJson(_ url: String, json: String, headers: [String: String] = [:],
-                  retries: Int = 0) async throws -> Resp {
+                  retries: Int = 0, timeout: TimeInterval? = nil) async throws -> Resp {
         try await exec(method: "POST", url: url, headers: headers,
-                       body: Data(json.utf8), contentType: Http.jsonType, retries: retries)
+                       body: Data(json.utf8), contentType: Http.jsonType, retries: retries, timeout: timeout)
     }
 
     func postForm(_ url: String, form: String, headers: [String: String] = [:]) async throws -> Resp {
@@ -223,7 +244,7 @@ final class Http {
     }
 
     private func exec(method: String, url: String, headers: [String: String],
-                      body: Data?, contentType: String?, retries: Int = 0) async throws -> Resp {
+                      body: Data?, contentType: String?, retries: Int = 0, timeout: TimeInterval? = nil) async throws -> Resp {
         var cur = WebVpn.rewrite(url)
         var m = method
         var b = body
@@ -231,8 +252,10 @@ final class Http {
         var hops = 0
 
         while true {
+            try Task.checkCancellation()
             guard let u = URL(string: cur) else { throw XpuError("非法 URL: \(cur)") }
             var req = URLRequest(url: u)
+            if let timeout { req.timeoutInterval = timeout }
             req.httpMethod = m
             req.setValue(Const.ua, forHTTPHeaderField: "User-Agent")
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -253,7 +276,7 @@ final class Http {
                     if attempt < retries, Http.transient(error) {
                         attempt += 1
                         LogStore.w("网络抖动（\(Http.errCode(error))），重试 \(attempt)/\(retries): \(cur)")
-                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        try await Task.sleep(for: .milliseconds(600))
                         continue
                     }
                     throw error

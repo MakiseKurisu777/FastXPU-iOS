@@ -7,14 +7,17 @@ enum Qr {
 
     private static let ctx = CIContext()
 
-    static func image(_ content: String, scale: CGFloat = 10) -> UIImage? {
+    static func raster(_ content: String, scale: CGFloat = 10) -> CGImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(content.utf8)
         filter.correctionLevel = "M"
         guard let out = filter.outputImage else { return nil }
         let scaled = out.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cg = ctx.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cg)
+        return ctx.createCGImage(scaled, from: scaled.extent)
+    }
+
+    static func image(_ content: String) -> UIImage? {
+        raster(content).map { UIImage(cgImage: $0) }
     }
 }
 

@@ -60,18 +60,16 @@ struct SignScreen: View {
                         if ea != eb { return !ea }
                         return a.start > b.start
                     }
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            ForEach(sorted, id: \.id) { s in
-                                NavigationLink(value: SignRoute(id: s.id, schoolId: s.schoolId, signId: s.signId)) {
-                                    SignCard(s: s)
+                    List {
+                        Section("签到消息") {
+                            ForEach(sorted, id: \.id) { sign in
+                                NavigationLink(value: SignRoute(id: sign.id, schoolId: sign.schoolId, signId: sign.signId)) {
+                                    SignRow(s: sign)
                                 }
-                                .buttonStyle(PressableStyle())
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
                     }
+                    .listStyle(.insetGrouped)
                     .refreshable { vm.loadSigns() }
                 }
             case .idle, .loading:
@@ -83,14 +81,11 @@ struct SignScreen: View {
         .background(pal.bg.ignoresSafeArea())
         .navigationTitle("签到")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: SignRoute.self) { r in
-            SignDetailView(vm: vm, route: r)
-        }
         .onAppear { vm.loadSigns() }
     }
 }
 
-private struct SignCard: View {
+private struct SignRow: View {
     let s: SignItem
     @Environment(\.pal) private var pal
 
@@ -101,22 +96,19 @@ private struct SignCard: View {
     }
 
     var body: some View {
-        SectionCard {
-            HStack {
-                Tag(text: modeName(s.signMode))
-                Spacer()
+        VStack(alignment: .leading, spacing: 5) {
+            LabeledContent {
                 Text(statusText(s.signStatus, s.type))
-                    .font(.system(size: 12)).foregroundStyle(statusColor())
+                    .font(.footnote).foregroundStyle(statusColor())
+            } label: {
+                Text(s.signTitle.isEmpty ? "签到" : s.signTitle).font(.subheadline.weight(.semibold))
             }
-            Spacer().frame(height: 8)
-            Text(s.signTitle)
-                .font(.system(size: 16, weight: .medium)).foregroundStyle(pal.ink)
-            Spacer().frame(height: 8)
-            Row2(label: "签到时间", value: "\(fmtDot(s.start)) – \(fmtDot(s.end))")
-            Row2(label: "签到校区",
-                 value: s.areas.isEmpty ? "-" : "\(s.areas.count) 个（\(s.areas.map(\.name).joined(separator: "、"))）")
-            Row2(label: "发布人", value: "\(s.createName)-\(s.createCollege)")
+            Text("\(fmtDot(s.start)) – \(fmtDot(s.end))")
+                .font(.footnote).foregroundStyle(.secondary)
+            Text(([modeName(s.signMode)] + s.areas.map(\.name)).joined(separator: " · "))
+                .font(.footnote).foregroundStyle(.secondary)
         }
+        .padding(.vertical, 4)
     }
 }
 
@@ -135,7 +127,7 @@ private struct Tag: View {
     }
 }
 
-private struct SignDetailView: View {
+struct SignDetailView: View {
     @ObservedObject var vm: AppViewModel
     let route: SignRoute
     @Environment(\.pal) private var pal
@@ -204,8 +196,7 @@ private struct SignDetailView: View {
                                 FenceCard(areas: s.areas)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
+                        .screenContent()
                     }
                     .frame(maxHeight: .infinity)
 

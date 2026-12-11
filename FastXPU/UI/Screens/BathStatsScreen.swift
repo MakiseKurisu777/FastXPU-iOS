@@ -1,120 +1,154 @@
 import SwiftUI
 import Charts
 
-/// 洗澡统计：概览 + 按月趋势 + 设备排行 + 全部记录。
-/// 记录由 BathApi.allDebitRecords 翻页拉全（原来只取第 1 页 10 个月）。
 struct BathStatsScreen: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var selectedMonth: String?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                switch vm.bathRecords {
-                case .ok(let months):
-                    content(months)
-                case .idle, .loading:
-                    Loading().frame(height: 220)
-                case .err(let m):
-                    ErrorBox(message: m) { vm.loadBathRecords() }
+        List {
+            switch vm.bathRecords {
+            case .ok(let months):
+                let records = BathStat.flat(months)
+                Section {
+                    BathWeekCard(phase: vm.bathRecords, asOf: vm.bathRecordsAsOf,
+                                 retry: vm.loadBathRecords)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                }
+                Section("洗浴概览") {
+                    BathMetrics(records: records, totals: true)
+                        .padding(.vertical, 5)
+                    if !records.isEmpty {
+                        LabeledContent("平均每次花费", value: TradeStat.yuan(BathStat.sum(records) / Double(records.count)) + " 元")
+                        let times = records.compactMap(BathStat.seconds)
+                        if !times.isEmpty {
+                            LabeledContent("平均每次时长", value: BathStat.duration(times.reduce(0, +) / times.count))
+                        }
+                    }
+                }
+
+                let points = BathStat.byMonth(months)
+                if !points.isEmpty { monthlyChart(points) }
+
+                if records.isEmpty {
+                    Section("洗浴记录") {
+                        Text("暂无洗浴记录").foregroundStyle(.secondary)
+                    }
+                } else {
+                    ForEach(months.filter { !$0.details.isEmpty }, id: \.month) { month in
+                        Section(BathStat.monthLabel(month.month)) {
+                            ForEach(Array(BathStat.sorted(month.details).enumerated()), id: \.offset) { _, record in
+                                BathRecordRow(record: record)
+                            }
+                        }
+                    }
+                }
+            case .idle, .loading:
+                Section { ProgressView("正在读取洗浴记录…") }
+            case .err(let message):
+                Section {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    Button("重新读取", action: vm.loadBathRecords)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
         }
-        .background(pal.bg.ignoresSafeArea())
-        .navigationTitle("洗澡统计")
+        .listStyle(.insetGrouped)
+        .navigationTitle("用水统计")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { vm.loadBathRecords() }
-        .onAppear { vm.loadBathRecords() }
+        .refreshable { await vm.refreshBathRecords() }
+        .task { if case .idle = vm.bathRecords { await vm.refreshBathRecords() } }
     }
 
-    @ViewBuilder
-    private func content(_ months: [BathMonth]) -> some View {
-        let all = BathStat.flat(months)
-        let total = BathStat.sum(all)
-        let seconds = all.reduce(0) { $0 + $1.usedTime }
+    private func monthlyChart(_ points: [BathStat.MonthPoint]) -> some View {
+        let ticks = chartTicks(points.map(\.month), limit: typeSize.isAccessibilitySize ? 3 : 4)
+        let shown = points.first { $0.month == selectedMonth } ?? points.last
+        return Section("每月花费") {
+            VStack(alignment: .leading, spacing: 12) {
+                if let shown {
+                    LabeledContent {
+                        Text(TradeStat.yuan(shown.amount) + " 元")
+                            .font(.title3.weight(.semibold)).monospacedDigit()
+                    } label: {
+                        Text(BathStat.monthLabel(shown.month))
+                            .font(.subheadline)
+                    }
+                }
 
-        SectionCard {
-            CardTitle(text: "概览", trailing: "\(months.count) 个月 · \(all.count) 次")
-            Spacer().frame(height: 12)
-            HStack {
-                Stat(label: "总花费", value: String(format: "%.2f", total), unit: "元")
-                Spacer()
-                Stat(label: "总次数", value: "\(all.count)", unit: "次")
-                Spacer()
-                Stat(label: "总时长", value: BathStat.dur(seconds), unit: "")
-            }
-            Spacer().frame(height: 12)
-            ThinDivider()
-            Spacer().frame(height: 12)
-            HStack {
-                Stat(label: "单次均价",
-                     value: String(format: "%.2f", all.isEmpty ? 0 : total / Double(all.count)), unit: "元")
-                Spacer()
-                Stat(label: "单次均时",
-                     value: BathStat.dur(all.isEmpty ? 0 : seconds / all.count), unit: "")
-                Spacer()
-                Stat(label: "月均",
-                     value: String(format: "%.2f", months.isEmpty ? 0 : total / Double(months.count)), unit: "元")
-            }
-        }
-
-        let monthly = BathStat.byMonth(months)
-        if !monthly.isEmpty {
-            SectionCard {
-                CardTitle(text: "每月花费")
-                Spacer().frame(height: 10)
-                Chart(monthly, id: \.month) { m in
-                    BarMark(x: .value("月份", m.month), y: .value("金额", m.amount))
-                        .foregroundStyle(pal.accent)
+                Chart(points, id: \.month) { point in
+                    BarMark(x: .value("月份", point.month), y: .value("花费（元）", point.amount))
+                        .foregroundStyle(shown?.month == point.month ? pal.accent : pal.accent.opacity(0.42))
                         .cornerRadius(3)
+                        .accessibilityLabel(BathStat.monthLabel(point.month))
+                        .accessibilityValue(TradeStat.yuan(point.amount) + " 元")
+                }
+                .chartXSelection(value: $selectedMonth)
+                .chartXAxis {
+                    AxisMarks(values: ticks) { value in
+                        if let month = value.as(String.self) {
+                            AxisValueLabel { Text(BathStat.axisLabel(month)).font(.caption2) }
+                        }
+                    }
                 }
                 .chartYAxis {
-                    AxisMarks(position: .leading) { v in
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) {
                         AxisGridLine()
-                        AxisValueLabel {
-                            if let n = v.as(Double.self) { Text(String(format: "%.0f", n)) }
-                        }
+                        AxisValueLabel()
                     }
                 }
-                .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 4)) { v in
-                        AxisValueLabel {
-                            if let s = v.as(String.self) { Text(String(s.suffix(5))) }
-                        }
-                    }
-                }
-                .frame(height: 170)
+                .frame(height: 160)
             }
+            .padding(.vertical, 6)
         }
+    }
+}
 
-        let devices = BathStat.byDevice(all)
-        if !devices.isEmpty {
+struct BathWeekCard: View {
+    let phase: Ui<[BathMonth]>
+    let asOf: Date?
+    let retry: () -> Void
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let week = CampusDate.Week(containing: context.date)
             SectionCard {
-                CardTitle(text: "设备排行", trailing: "共 \(devices.count) 台")
-                Spacer().frame(height: 6)
-                ForEach(Array(devices.prefix(10).enumerated()), id: \.offset) { i, d in
-                    if i > 0 { ThinDivider() }
-                    BathDeviceRow(rank: i + 1, d: d, total: total)
-                }
-            }
-        }
-
-        SectionCard {
-            CardTitle(text: "全部记录", trailing: "\(all.count) 条")
-            Spacer().frame(height: 6)
-            if months.isEmpty {
-                EmptyBox(text: "还没有洗澡记录")
-            } else {
-                ForEach(months, id: \.month) { m in
-                    Text(m.month)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(pal.inkFaint)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 10)
-                    ForEach(Array(m.details.enumerated()), id: \.offset) { _, d in
-                        BathLine(d: d)
+                VStack(alignment: .leading, spacing: 10) {
+                    CardTitle(text: "本周洗浴用水统计", trailing: week.title)
+                    switch phase {
+                    case .ok(let months):
+                        let records = BathStat.flat(months)
+                        let through = asOf ?? context.date
+                        if through >= week.start {
+                            BathMetrics(records: BathStat.thisWeek(records, on: context.date))
+                        } else {
+                            Button("刷新本周记录", action: retry)
+                        }
+                        if CampusDate.key(through) < CampusDate.key(context.date) {
+                            Text("记录截至 \(CampusDate.short(through))")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if let last = records.first {
+                            Divider()
+                            LabeledContent {
+                                Text(BathStat.seconds(last).map(BathStat.duration) ?? "暂无时长")
+                                    .font(.subheadline.weight(.semibold))
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("最近一次洗浴").font(.subheadline)
+                                    let time = BathStat.timestamp(last)
+                                    if !time.isEmpty {
+                                        Text(String(time.prefix(16))).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    case .idle, .loading:
+                        ProgressView("正在读取洗浴记录…").font(.subheadline)
+                    case .err(let message):
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        Button("重试", action: retry)
                     }
                 }
             }
@@ -122,88 +156,105 @@ struct BathStatsScreen: View {
     }
 }
 
-private struct BathDeviceRow: View {
-    let rank: Int
-    let d: BathStat.Device
-    let total: Double
-    @Environment(\.pal) private var pal
+struct BathMetrics: View {
+    let records: [BathDetail]
+    var totals = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("\(rank)").font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(pal.inkFaint).frame(width: 20, alignment: .leading)
-                Text(d.name).font(.system(size: 14)).foregroundStyle(pal.ink).lineLimit(1)
-                Spacer()
-                Text(String(format: "%.2f", d.amount))
-                    .font(.system(size: 14, weight: .medium)).foregroundStyle(pal.ink)
-                Text("\(d.count) 次").font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-            }
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(pal.divider)
-                    Rectangle().fill(pal.accent)
-                        .frame(width: g.size.width * (total > 0 ? CGFloat(d.amount / total) : 0))
+        let seconds = records.compactMap(BathStat.seconds)
+        MetricRow {
+            Stat(label: totals ? "总花费" : "花费", value: TradeStat.yuan(BathStat.sum(records)), unit: "元")
+            Stat(label: totals ? "总次数" : "洗浴次数", value: "\(records.count)", unit: "次")
+            Stat(label: totals ? "总时长" : "洗浴时长",
+                 value: seconds.isEmpty && !records.isEmpty ? "—" : BathStat.duration(seconds.reduce(0, +)))
+        }
+    }
+}
+
+private struct BathRecordRow: View {
+    let record: BathDetail
+
+    var body: some View {
+        LabeledContent {
+            Text(TradeStat.yuan(BathStat.amount(record)) + " 元").monospacedDigit()
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(String(BathStat.timestamp(record).prefix(16))).font(.subheadline.weight(.medium))
+                if let seconds = BathStat.seconds(record) {
+                    Text(BathStat.duration(seconds)).font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .frame(height: 3)
-            .clipShape(Capsule())
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
     }
 }
 
-private struct BathLine: View {
-    let d: BathDetail
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(BathStat.shortName(d.deviceName))
-                    .font(.system(size: 14)).foregroundStyle(pal.ink)
-                Text("\(String(d.startTime.prefix(16))) · \(BathStat.dur(d.usedTime))")
-                    .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(String(format: "%.2f", BathStat.amount(d)))
-                .font(.system(size: 15, weight: .medium)).foregroundStyle(pal.ink)
-        }
-        .padding(.vertical, 10)
-    }
-}
-
-/// 洗澡统计的纯计算。金额单位分，时长单位秒。
 enum BathStat {
-    struct MonthPoint { let month: String; let amount: Double; let count: Int }
-    struct Device { let name: String; let amount: Double; let count: Int; let seconds: Int }
+    struct MonthPoint { let month: String; let amount: Double }
 
-    static func amount(_ d: BathDetail) -> Double { Double(d.usedAmount) / 100 }
-    static func flat(_ ms: [BathMonth]) -> [BathDetail] { ms.flatMap(\.details) }
-    static func sum(_ l: [BathDetail]) -> Double { l.reduce(0) { $0 + amount($1) } }
-    static func shortName(_ s: String) -> String {
-        let last = s.components(separatedBy: "-").last ?? s
-        return last.isEmpty ? s : last
-    }
-    static func dur(_ sec: Int) -> String {
-        let h = sec / 3600, m = (sec % 3600) / 60
-        if h > 0 { return "\(h) 时 \(m) 分" }
-        return "\(m) 分 \(sec % 60) 秒"
-    }
+    static func amount(_ record: BathDetail) -> Double { Double(record.usedAmount) / 100 }
+    static func sum(_ records: [BathDetail]) -> Double { records.reduce(0) { $0 + amount($1) } }
 
-    static func byMonth(_ ms: [BathMonth]) -> [MonthPoint] {
-        ms.map { MonthPoint(month: $0.month, amount: Double($0.totalAmount) / 100, count: $0.details.count) }
-            .sorted { $0.month < $1.month }
-    }
-
-    static func byDevice(_ l: [BathDetail]) -> [Device] {
-        var map: [String: (Double, Int, Int)] = [:]
-        for d in l {
-            let k = shortName(d.deviceName)
-            let cur = map[k] ?? (0, 0, 0)
-            map[k] = (cur.0 + amount(d), cur.1 + 1, cur.2 + d.usedTime)
+    static func timestamp(_ record: BathDetail) -> String {
+        for raw in [record.startTime, record.accTime, record.endTime] {
+            if let date = CampusDate.parseDay(raw) {
+                return CampusDate.key(date) + raw.dropFirst(10).replacingOccurrences(of: "T", with: " ")
+            }
         }
-        return map.map { Device(name: $0.key, amount: $0.value.0, count: $0.value.1, seconds: $0.value.2) }
-            .sorted { $0.amount > $1.amount }
+        return ""
+    }
+
+    static func sorted(_ records: [BathDetail]) -> [BathDetail] {
+        records.sorted { timestamp($0) > timestamp($1) }
+    }
+
+    static func flat(_ months: [BathMonth]) -> [BathDetail] {
+        sorted(months.flatMap(\.details))
+    }
+
+    static func thisWeek(_ records: [BathDetail], on date: Date) -> [BathDetail] {
+        let week = CampusDate.Week(containing: date)
+        let today = CampusDate.key(date)
+        return records.filter {
+            let day = String(timestamp($0).prefix(10))
+            return week.days.contains(day) && day <= today
+        }
+    }
+
+    static func seconds(_ record: BathDetail) -> Int? {
+        if record.usedTime > 0 { return record.usedTime }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.timeZone = CampusDate.timeZone
+        parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let start = record.startTime.replacingOccurrences(of: "T", with: " ")
+        let end = record.endTime.replacingOccurrences(of: "T", with: " ")
+        guard let a = parser.date(from: start), let b = parser.date(from: end), b > a else { return nil }
+        return Int(b.timeIntervalSince(a))
+    }
+
+    static func duration(_ seconds: Int) -> String {
+        if seconds == 0 { return "0 分钟" }
+        let hours = seconds / 3600
+        let minutes = (seconds % 3600) / 60
+        if hours > 0 { return "\(hours) 小时 \(minutes) 分" }
+        return "\(minutes) 分 \(seconds % 60) 秒"
+    }
+
+    static func byMonth(_ months: [BathMonth]) -> [MonthPoint] {
+        months.filter { CampusDate.parseDay($0.month + "-01") != nil }
+            .sorted { $0.month < $1.month }
+            .map { MonthPoint(month: $0.month, amount: Double($0.totalAmount) / 100) }
+    }
+
+    static func monthLabel(_ key: String) -> String {
+        guard let month = CampusDate.parseDay(key + "-01") else { return key }
+        let parts = CampusDate.calendar.dateComponents([.year, .month], from: month)
+        return "\(parts.year ?? 0) 年 \(parts.month ?? 0) 月"
+    }
+
+    static func axisLabel(_ key: String) -> String {
+        guard let month = CampusDate.parseDay(key + "-01") else { return key }
+        return "\(CampusDate.calendar.component(.month, from: month))月"
     }
 }

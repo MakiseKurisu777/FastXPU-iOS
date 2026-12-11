@@ -122,7 +122,9 @@ struct LeaveDetail: Equatable {
     var teacherName: String
     var teacherPhone: String
     var submitTime: String
-    var accessory: [String]
+    var attachments: [URL]
+    var terminatedBy: String
+    var terminatedAt: String
     var name: String
     var number: String
     var college: String
@@ -134,6 +136,28 @@ struct LeaveDetail: Equatable {
     var avatar: String
     var approves: [LeaveApprove]
     var fields: [LeaveField]
+}
+
+struct LeaveTrip: Identifiable {
+    var id: String
+    var vehicle: String
+    var number: String
+    var station: String
+    var startTime: String
+    var endTime: String
+    var startCity: String
+    var endCity: String
+
+    init(_ row: JO) {
+        id = row.str("id")
+        vehicle = row.str("vehicle")
+        number = row.str("number")
+        station = row.str("station")
+        startTime = row.str("startTime").replacingOccurrences(of: "T", with: " ")
+        endTime = row.str("endTime").replacingOccurrences(of: "T", with: " ")
+        startCity = row.str("startCity")
+        endCity = row.str("endCity")
+    }
 }
 
 /// 请假凭证：qrcode 字段就是二维码内容，官方每 50 秒刷新一次
@@ -191,11 +215,10 @@ struct FenceArea {
     var radius: Int
 }
 
-struct InOutBatch {
+struct InOutBatch: Identifiable {
     var id: String
+    var recordID: String
     var name: String
-    var startDate: String
-    var endDate: String
     var vacationStartDate: String
     var vacationEndDate: String
     var backStartDate: String
@@ -203,6 +226,28 @@ struct InOutBatch {
     var state: Int
     var vacationState: Int
     var backState: Int
+    var showsDeparture: Bool
+    var showsReturn: Bool
+
+    func detailPath(returning: Bool) -> String {
+        let base = "/h5/mobile/campushInOut/index/apply"
+        let status = returning ? backState : vacationState
+        // 未申请的批次从官方列表进入，保留承诺书、日期范围和校方动态表单。
+        guard status != 0, !recordID.isEmpty else { return base }
+        let detail = returning ? "backDetail" : "leaveDetail"
+        return "\(base)/\(detail)?batchId=\(Portal.urlEnc(id))&id=\(Portal.urlEnc(recordID))&state=\(status)"
+    }
+}
+
+struct StudentWebPage {
+    let url: URL
+    let cookies: [Cookie]
+}
+
+struct StudentSurveyService: Identifiable {
+    let id: String
+    let name: String
+    let path: String
 }
 
 struct NoticeCounts: Equatable {
@@ -219,6 +264,7 @@ final class WzApi {
     private let portalAt: String
     private let http = Http()
     private let referer = "\(Const.wz)/h5/mobile/basicinfo/index/webview/index"
+    private var sessionTask: Task<Void, Error>?
 
     init(portalAt: String) { self.portalAt = portalAt }
 
@@ -227,35 +273,76 @@ final class WzApi {
         try await ensureSession()
     }
 
-    /// 离返校：走一遍全新学工 SSO，返回（官方 H5 落地 URL，SSO 落地 cookie）。
-    /// 申请流程本身没有可用的开放接口（官方 APK 的离返校 chunk 未挖到），这里把用户带到官方页面办理。
-    func inOutEntry() async throws -> (String, [(String, String)]) {
+    func studentPage(path: String) async throws -> StudentWebPage {
+        guard var requested = URLComponents(string: path), requested.scheme == nil,
+              requested.host == nil, requested.path.hasPrefix("/h5/mobile/") else {
+            throw XpuError("学工页面地址不可用")
+        }
+        // 学工登录会把传入路径放进 OAuth state，子页面查询的 &id、&state 会在这里丢失。
+        let detailQuery = requested.percentEncodedQueryItems ?? []
+        let fragment = requested.percentEncodedFragment
+        requested.percentEncodedQuery = nil
+        requested.percentEncodedFragment = nil
+        guard let entry = requested.string else { throw XpuError("学工页面地址不可用") }
         let fresh = Http()
         let finalUrl = try await Portal.sso(
             portalAt,
-            entry: "\(Const.wz)/basicinfo/mobile/login/oauthXpu?path="
-                + Portal.urlEnc("/h5/mobile/campushInOut/index/publish"),
+            entry: "\(Const.wz)/basicinfo/mobile/login/oauthXpu?path=" + Portal.urlEnc(entry),
             target: fresh
         )
-        return (finalUrl, fresh.cookies.all().map { ($0.name, $0.value) })
+        let schoolHost = URL(string: Const.wz)?.host
+        guard var landed = URLComponents(string: finalUrl), landed.scheme == "https",
+              let host = landed.host, host == schoolHost || host == "webvpn.xpu.edu.cn",
+              landed.path.contains("/h5/mobile/") else {
+            throw XpuError("学校未返回学工页面，请重试")
+        }
+        if !detailQuery.isEmpty || fragment != nil {
+            let route = "/" + requested.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let landing = "/" + landed.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard landing == route || (host == "webvpn.xpu.edu.cn" && landing.hasSuffix(route)) else {
+                throw XpuError("学校跳转到了其他页面，请从学工入口重新打开")
+            }
+            let names = Set(detailQuery.map(\.name))
+            let landingQuery = (landed.percentEncodedQueryItems ?? []).filter { !names.contains($0.name) }
+            if !detailQuery.isEmpty { landed.percentEncodedQueryItems = landingQuery + detailQuery }
+            if let fragment { landed.percentEncodedFragment = fragment }
+        }
+        guard let url = landed.url else { throw XpuError("学校未返回有效的学工页面") }
+        return StudentWebPage(url: url, cookies: fresh.cookies.all())
+    }
+
+    func attachmentPage(url: URL) async throws -> StudentWebPage {
+        guard attachmentURLs(url.absoluteString).contains(url) else { throw XpuError("学校附件地址不可用") }
+        if url.host == URL(string: Const.wz)?.host {
+            try await ensureSession()
+            guard let destination = URL(string: WebVpn.rewrite(url.absoluteString)),
+                  destination.scheme == "https" else { throw XpuError("学校附件地址不可用") }
+            return StudentWebPage(url: destination, cookies: http.cookies.all())
+        }
+        return StudentWebPage(url: url, cookies: [])
     }
 
     private func ensureSession() async throws {
-        if http.cookies.find("JWSESSION") != nil { return }
-        _ = try await Portal.sso(
-            portalAt,
-            entry: "\(Const.wz)/basicinfo/mobile/login/oauthXpu?path="
-                + Portal.urlEnc("/h5/mobile/leave2/index/publish"),
-            target: http
-        )
+        if let sessionTask { return try await sessionTask.value }
+        if let cookie = http.cookies.find("JWSESSION"), cookie.expires.map({ $0 > Date() }) ?? true { return }
+        let task = Task {
+            _ = try await Portal.sso(
+                portalAt,
+                entry: "\(Const.wz)/basicinfo/mobile/login/oauthXpu?path="
+                    + Portal.urlEnc("/h5/mobile/leave2/index/publish"),
+                target: http
+            )
+            guard http.cookies.find("JWSESSION") != nil else { throw XpuError("学校未返回学工会话") }
+        }
+        sessionTask = task
+        defer { sessionTask = nil }
+        try await task.value
     }
 
     private func unwrap(_ body: String) async throws -> JO {
         let j = JO.parse(body) ?? JO(nil)
         let code = j.dict?["code"] == nil ? -1 : j.int("code")
         if code == 102 || code == 103 {
-            http.cookies.clear()
-            try await ensureSession()
             throw XpuError("学工会话已过期，请重试")
         }
         if code != 0 {
@@ -273,10 +360,15 @@ final class WzApi {
     @discardableResult
     private func get(_ path: String, params: [String: String] = [:]) async throws -> JO {
         try await ensureSession()
-        let r = try await http.get(
-            Const.wz + path + query(params),
-            headers: ["Referer": referer, "X-Requested-With": "XMLHttpRequest"]
-        )
+        let issued = http.cookies.find("JWSESSION")?.value
+        let url = Const.wz + path + query(params)
+        let headers = ["Referer": referer, "X-Requested-With": "XMLHttpRequest"]
+        var r = try await http.get(url, headers: headers)
+        if let code = JO.parse(r.body)?.int("code"), code == 102 || code == 103 {
+            if sessionTask == nil, http.cookies.find("JWSESSION")?.value == issued { http.cookies.clear() }
+            try await ensureSession()
+            r = try await http.get(url, headers: headers)
+        }
         return try await unwrap(r.body)
     }
 
@@ -288,10 +380,13 @@ final class WzApi {
     @discardableResult
     private func postQ(_ path: String, params: [String: String], payload: [String: Any]) async throws -> JO {
         try await ensureSession()
+        let issued = http.cookies.find("JWSESSION")?.value
         let r = try await http.postJson(
             Const.wz + path + query(params), json: JO.stringify(payload),
             headers: ["Referer": referer, "X-Requested-With": "XMLHttpRequest"]
         )
+        if let code = JO.parse(r.body)?.int("code"), code == 102 || code == 103,
+           sessionTask == nil, http.cookies.find("JWSESSION")?.value == issued { http.cookies.clear() }
         return try await unwrap(r.body)
     }
 
@@ -439,8 +534,14 @@ final class WzApi {
         let l = o.objOrNil("leaves").map { obj($0) } ?? JO([String: Any]())
         let ap = o.arr("approveList")
         let fl = o.arr("fieldList")
+        guard l.has("id") else { throw XpuError("学校没有返回这条请假记录") }
         var leaveLocation = l.str("leaveLocation")
         leaveLocation = leaveLocation.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        let extra = fl.flatMap { field in
+            [l.value(field.str("field")), l.value(field.str("id")), field.value("value")].flatMap(attachmentURLs)
+        }
+        let urls = attachmentURLs(l.value("accessory")) + extra
+        var seen = Set<URL>()
         return LeaveDetail(
             id: l.str("id"), leaveType: l.str("leaveType"), leaveTypeId: l.str("leaveTypeId"),
             beginTime: l.str("beginTime"), endTime: l.str("endTime"), reason: l.str("reason"),
@@ -449,7 +550,8 @@ final class WzApi {
             emergencyContact: l.str("emergencyContact"), leaveLocation: leaveLocation,
             teacherName: l.str("teacherName"), teacherPhone: l.str("teacherPhone"),
             submitTime: l.str("submitTime"),
-            accessory: l.str("accessory").components(separatedBy: ",").filter { !$0.isEmpty },
+            attachments: urls.filter { seen.insert($0).inserted },
+            terminatedBy: l.str("terminateUserName"), terminatedAt: l.str("terminateTime"),
             name: l.str("name"), number: l.str("number"), college: l.str("college"),
             classesName: l.str("classesName"), major: l.str("major"), dorm: l.str("dorm"),
             location: l.str("location"), area: l.str("area"), avatar: l.str("avatar"),
@@ -461,6 +563,31 @@ final class WzApi {
             },
             fields: fl.map { parseField($0) }
         )
+    }
+
+    private func attachmentURLs(_ raw: Any?) -> [URL] {
+        if let list = raw as? [Any] { return list.flatMap(attachmentURLs) }
+        if let object = raw as? [String: Any] {
+            return ["url", "fileUrl", "src"].flatMap { attachmentURLs(object[$0]) }
+        }
+        guard let raw = raw as? String else { return [] }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return [] }
+        if value.hasPrefix("[") || value.hasPrefix("{") || value.hasPrefix("\"") {
+            if let parsed = JO.parse(value), !parsed.isNull { return attachmentURLs(parsed.raw) }
+        }
+        let allowedHosts = ["jwoss.wozaixiaoyuan.com", "jwoss-h5.wozaixiaoyuan.com", "jwoss.xpu.edu.cn",
+                            "wzxy.xpu.edu.cn", "wzxy-www.oss-cn-hangzhou.aliyuncs.com"]
+        let parts = value.components(separatedBy: ",https://").enumerated().map { index, part in
+            index == 0 ? part : "https://" + part
+        }
+        return parts.compactMap { part in
+            let text = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            let address = text.hasPrefix("//") ? "https:" + text : text
+            guard let url = URL(string: address), url.scheme == "https", let host = url.host,
+                  allowedHosts.contains(host), url.user == nil, url.password == nil else { return nil }
+            return url
+        }
     }
 
     /// 选好类型和起止时间后调，返回动态表单和审批人
@@ -552,8 +679,21 @@ final class WzApi {
     }
 
     /// 延期记录（多次延期时 tab 列表）。
-    func delayList(leavesId: String) async throws -> [JO] {
+    func delayList(leavesId: String) async throws -> [String] {
         arr(try await get("/leave2/mobile/student/leave/getDelayIdList", params: ["leavesId": leavesId]))
+            .map { $0.str("id") }.filter { !$0.isEmpty }
+    }
+
+    func leaveTrips(leavesId: String) async throws -> [LeaveTrip] {
+        arr(try await get("/leave2/mobile/student/leave/getTripList", params: ["leavesId": leavesId]))
+            .map(LeaveTrip.init).filter { !$0.id.isEmpty }
+    }
+
+    func leaveTrip(id: String) async throws -> LeaveTrip {
+        let data = try await get("/leave2/mobile/student/leave/getTripInfo", params: ["tripId": id])
+        let trip = data.obj("trip")
+        guard trip.dict != nil else { throw XpuError("学校没有返回该行程") }
+        return LeaveTrip(trip)
     }
 
     func applyDelay(submit: Int, body: [String: Any]) async throws {
@@ -564,6 +704,7 @@ final class WzApi {
     /// 假条发到邮箱。返回 (文件名, 解压密码)。
     func sendLeavePdf(leavesId: String) async throws -> (String, String) {
         let email = obj(try await get("/leave2/mobile/common/getMyEmail")).str("email")
+        guard !email.isEmpty else { throw XpuError("学工系统未绑定接收假条的邮箱") }
         try await ensureSession()
         let r = try await http.postJson(
             "\(Const.wz)/leave2/mobile/student/leave/sendLeavesPDF"
@@ -571,7 +712,7 @@ final class WzApi {
             json: "{}",
             headers: ["Referer": referer, "X-Requested-With": "XMLHttpRequest"]
         )
-        let j = JO.parse(r.body) ?? JO(nil)
+        guard let j = JO.parse(r.body), j.has("code") else { throw XpuError("学校未确认假条发送结果") }
         if j.int("code") != 0 {
             let m = j.str("message")
             throw XpuError(m.isEmpty ? "发送假条失败" : m)
@@ -632,17 +773,42 @@ final class WzApi {
         }
     }
 
-    func inOutBatches() async throws -> [InOutBatch] {
-        let o = obj(try await get("/campushInOut/pc/StudentMobileWeb/getBatchList"))
-        return o.arr("list").map { d in
-            InOutBatch(id: d.str("id"), name: d.str("name"), startDate: d.str("startDate"),
-                       endDate: d.str("endDate"),
+    func inOutBatches(page: Int) async throws -> (batches: [InOutBatch], hasMore: Bool) {
+        let size = 10
+        let data = try await get("/campushInOut/pc/StudentMobileWeb/getBatchList",
+                                 params: ["page": "\(page)", "size": "\(size)"])
+        guard data.has("list") else { throw XpuError("学校没有返回离返校批次列表") }
+        let rows = data.arr("list")
+        let batches = rows.compactMap { d -> InOutBatch? in
+            let id = d.str("batchId")
+            guard !id.isEmpty else { return nil }
+            let modes = d.str("typeName")
+            let canReturn = d.int("isStayConfirmBack") != 7
+                || (d.int("vacationState") == 7 && d.int("isStayConfirmBack") == 1)
+            return InOutBatch(id: id, recordID: d.str("id"), name: d.str("name"),
                        vacationStartDate: d.str("vacationStartDate"),
                        vacationEndDate: d.str("vacationEndDate"),
                        backStartDate: d.str("backStartDate"),
                        backEndDate: d.str("backEndDate"),
                        state: d.int("state"), vacationState: d.int("vacationState"),
-                       backState: d.int("backState"))
+                       backState: d.int("backState"),
+                       showsDeparture: modes.contains("0") || (modes.isEmpty && d.has("vacationStartDate")),
+                       showsReturn: canReturn && (modes.contains("1") || (modes.isEmpty && d.has("backStartDate"))))
+        }
+        return (batches, rows.count == size)
+    }
+
+    func surveyServices() async throws -> [StudentSurveyService] {
+        let groups = try await post("/basicinfo/mobile/my/app").list
+        var seen = Set<String>()
+        return groups.flatMap { $0.arr("apps") }.compactMap { app in
+            let name = app.str("name")
+            let page = app.str("page")
+            guard name.contains("问卷") || name.contains("调查") || name.contains("调研") else { return nil }
+            guard app.int("appType") == 0, page.hasPrefix("/"), !page.hasPrefix("//"),
+                  !page.contains("\\"), seen.insert(page).inserted else { return nil }
+            let path = page.hasPrefix("/h5/mobile/") ? page : "/h5/mobile/basicinfo/index" + page
+            return StudentSurveyService(id: page, name: name, path: path)
         }
     }
 

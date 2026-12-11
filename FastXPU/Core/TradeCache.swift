@@ -1,36 +1,34 @@
 import Foundation
 
-/// 流水磁盘缓存：和课表一样，进页面先渲染本地数据，后台静默补最新。
-/// 按「天数档位」各存一份，避免 30/90/180 互相覆盖。
+/// 付款码和历史报表共用一份完整流水缓存。
 enum TradeCache {
-
     private static var dir: URL {
-        let u = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let url = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("FastXPU", isDirectory: true)
-        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
-        return u
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
-    private static func file(_ days: Int) -> URL {
-        dir.appendingPathComponent(days <= 0 ? "trades-all.json" : "trades-\(days).json")
+    private static var file: URL { dir.appendingPathComponent("trades-all.json") }
+
+    static func save(_ ledger: TradeHistory) {
+        guard ledger.isComplete, let data = try? JSONEncoder().encode(ledger) else { return }
+        try? data.write(to: file, options: .atomic)
     }
 
-    static func save(_ list: [Trade], days: Int) {
-        guard let d = try? JSONEncoder().encode(list) else { return }
-        try? d.write(to: file(days), options: .atomic)
-    }
-
-    static func load(days: Int) -> (list: [Trade], savedAt: Date)? {
-        let f = file(days)
-        guard let d = try? Data(contentsOf: f),
-              let list = try? JSONDecoder().decode([Trade].self, from: d),
-              !list.isEmpty else { return nil }
-        let at = (try? FileManager.default.attributesOfItem(atPath: f.path)[.modificationDate] as? Date) ?? Date()
-        return (list, at)
+    static func load() -> TradeHistory? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        if let ledger = try? JSONDecoder().decode(TradeHistory.self, from: data) { return ledger }
+        // 旧版只缓存数组，无法判断哪些月份成功。
+        return (try? JSONDecoder().decode([Trade].self, from: data)).map {
+            TradeHistory(rows: $0, isComplete: false)
+        }
     }
 
     static func clear() {
-        for d in [0, 30, 90, 180] { try? FileManager.default.removeItem(at: file(d)) }
+        for name in ["trades-all.json", "trades-30.json", "trades-90.json", "trades-180.json"] {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 }
 
@@ -46,6 +44,10 @@ enum BathCache {
     static func save(_ months: [BathMonth]) {
         guard let d = try? JSONEncoder().encode(months) else { return }
         try? d.write(to: file, options: .atomic)
+    }
+
+    static func clear() {
+        try? FileManager.default.removeItem(at: file)
     }
 
     static func load() -> (months: [BathMonth], savedAt: Date)? {

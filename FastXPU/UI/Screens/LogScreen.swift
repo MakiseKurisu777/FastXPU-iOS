@@ -14,6 +14,7 @@ struct LogScreen: View {
     @State private var loadedBytes = 0
     @State private var fileSize = 0
     @State private var onlyErr = false
+    @State private var confirmClear = false
     @State private var showLimit = 300
     @State private var target: URL?
     @State private var fileInfos: [(url: URL, range: String)] = []
@@ -39,34 +40,14 @@ struct LogScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                SectionCard {
-                    HStack {
-                        Text("日志目录").font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                        Spacer()
-                        Text("磁盘 \(fileInfos.count) 个文件")
-                            .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                    }
-                    Spacer().frame(height: 2)
-                    Text(LogStore.dirPath())
-                        .font(.system(size: 11, design: .monospaced)).foregroundStyle(pal.inkSub)
-                    Spacer().frame(height: 6)
-                    Text(statusText)
-                        .font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                    Spacer().frame(height: 6)
-                    HStack(spacing: 8) {
-                        GhostButton("导出当前文件") { exportCurrent() }
-                        GhostButton("清空") {
-                            LogStore.clear()
-                            showLimit = LogScreen.page
-                            target = nil
-                            Task { await reloadFiles(); await load(bytes: LogScreen.chunk) }
-                            ToastCenter.shared.ok("已清空")
-                        }
-                    }
+                Picker("日志筛选", selection: $onlyErr) {
+                    Text("全部").tag(false)
+                    Text("仅错误").tag(true)
                 }
+                .pickerStyle(.segmented)
+                Text(statusText).font(.footnote).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
+            .screenContent()
 
             ThinDivider()
 
@@ -92,8 +73,7 @@ struct LogScreen: View {
                             .pressable()
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .screenContent(maxWidth: 900)
                 }
             }
         }
@@ -123,29 +103,34 @@ struct LogScreen: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "folder")
+                    Label("日志文件", systemImage: "folder")
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { onlyErr.toggle() } label: {
-                    Image(systemName: onlyErr
-                          ? "line.3.horizontal.decrease.circle.fill"
-                          : "line.3.horizontal.decrease.circle")
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    let text = filtered.joined(separator: "\n")
-                    UIPasteboard.general.string = text
-                    ToastCenter.shared.ok("已复制 \(text.count) 字")
+                Menu {
+                    Button("导出当前文件", systemImage: "doc") { exportCurrent() }
+                    Button("拷贝筛选结果", systemImage: "doc.on.doc") {
+                        let text = filtered.joined(separator: "\n")
+                        UIPasteboard.general.string = text
+                        ToastCenter.shared.ok("已复制 \(text.count) 字")
+                    }
+                    Button("分享筛选结果", systemImage: "square.and.arrow.up") {
+                        share(String(filtered.joined(separator: "\n").suffix(60000)))
+                    }
+                    Divider()
+                    Button("清空日志", systemImage: "trash", role: .destructive) { confirmClear = true }
                 } label: {
-                    Image(systemName: "doc.on.doc")
+                    Label("日志操作", systemImage: "ellipsis.circle")
                 }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { share(String(filtered.joined(separator: "\n").suffix(60000))) } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
+        }
+        .confirmationDialog("清空日志", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("清空日志", role: .destructive) {
+                LogStore.clear()
+                showLimit = LogScreen.page
+                target = nil
+                Task { await reloadFiles(); await load(bytes: LogScreen.chunk) }
+                ToastCenter.shared.ok("已清空")
             }
         }
         .task {

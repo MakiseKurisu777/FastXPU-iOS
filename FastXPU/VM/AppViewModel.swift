@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 enum Ui<T> {
     case idle
@@ -26,27 +27,20 @@ enum Auth {
     case failed(String)
 }
 
-/// 消费流水可选范围。0 表示「全部」= 服务端能给的最早时间（官方流水页最远 6 个自然月）。
+/// 学校最多提供最近六个自然月的流水。
 enum TradeRange {
     static let options = [0, 30, 90, 180]
-    /// 服务端保留的自然月数（官方流水页 generateDate 就是 6 个月）
     static let maxMonths = 6
 
-    static func label(_ days: Int) -> String { days <= 0 ? "全部" : "\(days) 天" }
+    static func label(_ days: Int) -> String { days == 0 ? "全部可查" : "近 \(days) 天" }
 
-    static func bounds(_ days: Int) -> (from: String, to: String) {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        let today = Date()
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        if days <= 0 {
-            let thisMonth = cal.date(from: cal.dateComponents([.year, .month], from: today)) ?? today
-            let from = cal.date(byAdding: .month, value: -(maxMonths - 1), to: thisMonth) ?? thisMonth
-            return (f.string(from: from), f.string(from: today))
-        }
-        let from = cal.date(byAdding: .day, value: -(max(1, days) - 1), to: today) ?? today
-        return (f.string(from: from), f.string(from: today))
+    static func start(_ days: Int, now: Date) -> String {
+        let calendar = CampusDate.calendar
+        let components = calendar.dateComponents([.year, .month], from: now)
+        let month = calendar.date(from: components) ?? now
+        let earliest = calendar.date(byAdding: .month, value: 1 - maxMonths, to: month) ?? month
+        let requested = days == 0 ? earliest : CampusDate.addingDays(1 - days, to: now)
+        return CampusDate.key(max(requested, earliest))
     }
 }
 
@@ -60,11 +54,19 @@ final class AppViewModel: ObservableObject {
 
     private var portalAt: String = ""
 
-    @Published var payCode: Ui<PayCode> = .idle
+    @Published private(set) var payCode: Ui<UIImage> = .idle
+    @Published private(set) var paySessionRevision = 0
+    private let payClock = ContinuousClock()
+    private let appStarted = ContinuousClock.now
+    private var measuredFirstCode = false
+    private var payRequest: Task<Bool, Never>?
+    private var payExpiry: Task<Void, Never>?
+    private var payValidUntil: ContinuousClock.Instant?
     @Published var cardUser: Ui<CardUser> = .idle
-    @Published var trades: Ui<[Trade]> = .idle
-    /// 流水实际生效的天数：请求 90 天失败回退 30 天时，这里会是 30
-    @Published private(set) var tradesDays = 0
+    @Published private(set) var trades: Ui<TradeHistory> = .idle
+    @Published private(set) var recentTrades: Ui<[Trade]> = .idle
+    private(set) var recentTradesDay: String?
+    private var tradeStatsRequest: Task<Void, Never>?
 
     /// 官方充值页地址（走完 SSO 后可用）
     @Published var official: Ui<OfficialPage> = .idle
@@ -72,14 +74,13 @@ final class AppViewModel: ObservableObject {
     /// 年度考核测评（问卷填写）：拿授权码，交给 WebView 打开官方 H5
     @Published var yearly: Ui<String> = .idle
 
-    /// 离返校官方页面（走完学工 SSO 后可用）
-    @Published var inOut: Ui<OfficialPage> = .idle
-
     /// 校园网自助系统页面（解绑设备用）
     @Published var drSelf: Ui<OfficialPage> = .idle
 
     @Published var waterCode: Ui<WaterCode> = .idle
-    @Published var bathRecords: Ui<[BathMonth]> = .idle
+    @Published private(set) var bathRecords: Ui<[BathMonth]> = .idle
+    private(set) var bathRecordsAsOf: Date?
+    private var bathRecordsRequest: Task<Void, Never>?
     @Published var timetable: Ui<PortalWeek> = .idle
     @Published var portalUser: Ui<PortalUser> = .idle
     @Published var notices: Ui<[PortalNotice]> = .idle
@@ -90,12 +91,10 @@ final class AppViewModel: ObservableObject {
     @Published var leaves: Ui<[Leave]> = .idle
     @Published var leaveDetail: Ui<LeaveDetail> = .idle
     @Published var leaveTypes: Ui<[LeaveType]> = .idle
-    @Published var leaveSetting: Ui<LeaveSetting> = .idle
     @Published var leaveProof: Ui<LeaveProof> = .idle
 
     /// 写操作（签到/请假提交/撤回/销假）的结果提示
     @Published var action: Ui<String> = .idle
-    @Published var leaveArea: Ui<LeaveArea> = .idle
     @Published var pdf: Ui<(String, String)> = .idle
     @Published var signs: Ui<[SignItem]> = .idle
     @Published var signDetail: Ui<SignItem> = .idle
@@ -129,25 +128,44 @@ final class AppViewModel: ObservableObject {
         let p = prefs.string(forKey: "password") ?? ""
         guard !a.isEmpty, !p.isEmpty else { return }
         if case .out = auth {} else { return }
-        login(account: a, password: p, remember: true)
+        login(account: a, password: p, remember: true, coldStart: true)
     }
 
     // MARK: - 登录 / 登出
 
-    func login(account: String, password: String, remember: Bool) {
+    func login(account: String, password: String, remember: Bool, coldStart: Bool = false) {
+        if case .working = auth { return }
         auth = .working
+        let start = payClock.now
+        if coldStart, remember, let cached = CardSessionStore.load(account: account) {
+            // 一卡通会话独立有效时，取码和门户自动登录可以同时进行。
+            yktApi = YktApi(portalAt: "", rememberedAccount: account, restored: cached)
+            LogStore.i("冷启动：复用有效的一卡通会话")
+            _ = requestPayCode()
+        }
         Task {
             do {
                 let at = try await Portal.login(user: account, pwd: password)
                 portalAt = at
-                if self.account != account { prefs.removeObject(forKey: AppViewModel.waterCodeKey) }
+                if self.account != account {
+                    if !self.account.isEmpty { CardSessionStore.remove(account: self.account) }
+                    prefs.removeObject(forKey: AppViewModel.waterCodeKey)
+                    TradeCache.clear()
+                    BathCache.clear()
+                }
+                if !remember { CardSessionStore.remove(account: account) }
                 self.account = account
                 prefs.set(account, forKey: "account")
                 prefs.set(remember ? password : "", forKey: "password")
+                yktApi?.updatePortalSession(at)
+                LogStore.i("门户登录耗时：\(start.duration(to: payClock.now))")
                 auth = .loggedIn
                 restoreTimetableCache()
                 preload()
             } catch {
+                yktApi?.cancelAuthentication()
+                yktApi = nil
+                resetPayCode()
                 auth = .failed(error.localizedDescription)
             }
         }
@@ -156,7 +174,9 @@ final class AppViewModel: ObservableObject {
     /// 退出登录。默认把记住的密码一起清掉，否则下次冷启动又会自动登回来。
     func logout(clearPassword: Bool = true) {
         if clearPassword { prefs.set("", forKey: "password") }
+        if !account.isEmpty { CardSessionStore.remove(account: account) }
         portalAt = ""
+        yktApi?.cancelAuthentication()
         yktApi = nil
         bathApi = nil
         jwApi = nil
@@ -169,14 +189,22 @@ final class AppViewModel: ObservableObject {
         TimetableCache.clear()
         prefs.removeObject(forKey: AppViewModel.waterCodeKey)
         TradeCache.clear()
+        BathCache.clear()
         WebVpn.clear()
         auth = .out
-        payCode = .idle
+        resetPayCode()
         cardUser = .idle
+        tradeStatsRequest?.cancel()
+        tradeStatsRequest = nil
         trades = .idle
+        recentTrades = .idle
+        recentTradesDay = nil
         official = .idle
         yearly = .idle
         waterCode = .idle
+        bathRecordsRequest?.cancel()
+        bathRecordsRequest = nil
+        bathRecordsAsOf = nil
         bathRecords = .idle
         timetable = .idle
         portalUser = .idle
@@ -188,9 +216,7 @@ final class AppViewModel: ObservableObject {
         leaves = .idle
         leaveDetail = .idle
         leaveTypes = .idle
-        leaveSetting = .idle
         leaveProof = .idle
-        leaveArea = .idle
         pdf = .idle
         action = .idle
         signs = .idle
@@ -266,7 +292,10 @@ final class AppViewModel: ObservableObject {
     }
     private func ykt() -> YktApi {
         if let v = yktApi { return v }
-        let v = YktApi(portalAt: portalAt); yktApi = v; return v
+        let remembered = !account.isEmpty && !savedPassword.isEmpty ? account : nil
+        let v = YktApi(portalAt: portalAt, rememberedAccount: remembered)
+        yktApi = v
+        return v
     }
     private func bath() -> BathApi {
         if let v = bathApi { return v }
@@ -307,26 +336,31 @@ final class AppViewModel: ObservableObject {
         guard let t = backgroundedAt else { return }
         backgroundedAt = nil
         let gap = Int(Date().timeIntervalSince(t))
-        guard gap >= 300 else { return }
+        guard gap >= 300, case .loggedIn = auth else { return }
+        let activeAccount = account
+        let activeSession = portalAt
         LogStore.i("回前台：后台 \(gap) 秒，校验门户会话")
         do {
-            _ = try await Portal.ticket(portalAt)
+            _ = try await Portal.ticket(activeSession)
         } catch {
+            guard account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
             LogStore.w("门户 token 已失效: \(error.localizedDescription)")
             let p = savedPassword
-            if !p.isEmpty, !account.isEmpty, let at = try? await Portal.login(user: account, pwd: p) {
+            if !p.isEmpty, !activeAccount.isEmpty, let at = try? await Portal.login(user: activeAccount, pwd: p) {
+                guard account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
                 portalAt = at
                 LogStore.i("已用记住的密码重登门户")
             } else {
                 LogStore.w("门户重登失败，需要用户手动重新登录")
             }
         }
+        guard account == activeAccount, case .loggedIn = auth else { return }
         invalidateSessions()
     }
 
     /// 丢弃全部子系统实例：token、cookie 一起失效，下次调用重新 SSO
     private func invalidateSessions() {
-        yktApi = nil
+        yktApi?.updatePortalSession(portalAt)
         bathApi = nil
         jwApi = nil
         wzApi = nil
@@ -334,7 +368,7 @@ final class AppViewModel: ObservableObject {
         drApi = nil
         rechargeApi = nil
         portalApi = nil
-        LogStore.i("子系统会话已全部作废，下次请求重走 SSO")
+        LogStore.i("门户相关子系统会话已更新")
     }
 
     // MARK: - 预加载
@@ -352,6 +386,7 @@ final class AppViewModel: ObservableObject {
         AppViewModel.preloadRunning = true
         preloading = true
         preloadDone = 0
+        let firstCode = hasUsablePayCode ? nil : requestPayCode()
         Task {
             defer {
                 StageBus.shared.text = ""
@@ -359,14 +394,19 @@ final class AppViewModel: ObservableObject {
                 AppViewModel.preloadRunning = false
                 LogStore.i("预加载结束")
             }
-            let names = ["一卡通", "浴室", "教务", "学工", "智慧学工", "校园网"]
-            preloadTotal = names.count
+            let names = ["浴室", "教务", "学工", "智慧学工", "校园网"]
+            let login = portalAt
+            preloadTotal = names.count + 1
+            StageBus.shared.text = "正在准备付款码"
+            _ = await firstCode?.value
+            guard !login.isEmpty, portalAt == login else { return }
+            preloadDone = 1
             for (i, name) in names.enumerated() {
-                StageBus.shared.text = "预加载 \(name)（\(i + 1)/\(names.count)）"
+                guard portalAt == login else { return }
+                StageBus.shared.text = "预加载 \(name)（\(i + 2)/\(preloadTotal)）"
                 let t0 = Date()
                 do {
                     switch name {
-                    case "一卡通": _ = try await ykt().ensureToken()
                     case "浴室": try await bath().warm()
                     case "教务": try await jw().warm()
                     case "学工": try await wz().warm()
@@ -377,46 +417,147 @@ final class AppViewModel: ObservableObject {
                 } catch {
                     LogStore.w("预加载 \(name) 失败: \(error.localizedDescription)")
                 }
-                preloadDone = i + 1
+                preloadDone = i + 2
             }
         }
     }
 
     // MARK: - 一卡通
 
-    func loadPayCode() { load(\.payCode) { try await self.ykt().payCode() } }
+    /// 预取、页面打开和手动刷新共用同一次取码。付款码只保存在当前进程。
+    @discardableResult
+    func preparePayCode(force: Bool = false) async -> Bool {
+        guard case .loggedIn = auth else { return false }
+        if let payRequest { return await payRequest.value }
+        if !force, hasUsablePayCode { return true }
+
+        return await requestPayCode().value
+    }
+
+    private var hasUsablePayCode: Bool {
+        guard let until = payValidUntil else { return false }
+        return payClock.now.advanced(by: .seconds(8)) < until && payCode.value != nil
+    }
+
+    private func requestPayCode() -> Task<Bool, Never> {
+        if let payRequest { return payRequest }
+        let api = ykt()
+        let start = payClock.now
+        let task = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return false }
+            defer { if self.yktApi === api { self.payRequest = nil } }
+            do {
+                let code = try await api.payCode()
+                let received = self.payClock.now
+                LogStore.i("付款码接口返回：\(start.duration(to: received))")
+                let content = code.qrcode
+                let render = Task.detached(priority: .userInitiated) { Qr.raster(content) }
+                guard let raster = await render.value else { throw XpuError("付款码图像生成失败") }
+                try Task.checkCancellation()
+                guard self.yktApi === api else { return false }
+                // 现行服务要求每 60 秒刷新；从发起取码开始保守计时。
+                let deadline = start.advanced(by: .seconds(50))
+                guard self.payClock.now < deadline else { throw XpuError("取码超时，请重试") }
+                self.payExpiry?.cancel()
+                self.payValidUntil = deadline
+                self.payCode = .ok(UIImage(cgImage: raster))
+                self.payExpiry = Task { [weak self] in
+                    try? await Task.sleep(until: deadline, clock: .continuous)
+                    guard let self, !Task.isCancelled else { return }
+                    self.payValidUntil = nil
+                    if case .ok = self.payCode {
+                        self.payCode = self.payRequest == nil ? .err("付款码已过期，请刷新") : .loading
+                    }
+                }
+                if !self.measuredFirstCode {
+                    self.measuredFirstCode = true
+                    LogStore.i("付款码首次就绪：应用初始化后 \(self.appStarted.duration(to: self.payClock.now))")
+                }
+                LogStore.i("付款码图像准备耗时：\(received.duration(to: self.payClock.now))")
+                return true
+            } catch {
+                guard !Task.isCancelled, self.yktApi === api else { return false }
+                LogStore.w("付款码取码失败：\(Http.errCode(error))，耗时 \(start.duration(to: self.payClock.now))")
+                if self.payCode.value == nil { self.payCode = .err(error.localizedDescription) }
+                return false
+            }
+        }
+        if payCode.value == nil { payCode = .loading }
+        payRequest = task
+        return task
+    }
+
+    func waitForPaymentPreparation() async { _ = await payRequest?.value }
+
+    var paymentRefreshDelay: Duration {
+        guard let deadline = payValidUntil else { return .seconds(8) }
+        return max(.seconds(1), payClock.now.duration(to: deadline) - .seconds(15))
+    }
+
+    private func resetPayCode() {
+        stopPayWatch()
+        payRequest?.cancel()
+        payExpiry?.cancel()
+        payRequest = nil
+        payExpiry = nil
+        payValidUntil = nil
+        payCode = .idle
+        paySessionRevision += 1
+    }
     func loadCardUser() { load(\.cardUser) { try await self.ykt().user() } }
-    func loadTrades(from: String, to: String) {
-        load(\.trades) { try await self.ykt().trades(from: from, to: to) }
-    }
+    /// 优先补齐今日和本周，上限六个月的历史单独更新；筛选在界面本地完成。
+    func loadTradeStatistics() async {
+        guard case .loggedIn = auth else { return }
+        if let tradeStatsRequest { return await tradeStatsRequest.value }
 
-    /// 按天数拉消费流水。接口按月切片 + 月内分页，30/90/180 天分别是 1/3/6 个月。
-    /// 命中磁盘缓存时先渲染缓存，后台静默补最新，不再整页转圈。
-    func loadTradesRange(days: Int) {
-        var hasCache = false
-        if let c = TradeCache.load(days: days) {
-            trades = .ok(c.list)
-            tradesDays = days
-            hasCache = true
-            LogStore.i("流水缓存命中：\(c.list.count) 条（\(days) 天，存于 \(c.savedAt)）")
-        }
-        load(\.trades, silent: hasCache) {
-            let (from, to) = TradeRange.bounds(days)
-            let v = try await self.ykt().trades(from: from, to: to, maxMonths: TradeRange.maxMonths)
-            TradeCache.save(v, days: days)
-            self.tradesDays = days > 0 ? days : Self.spanDays(from, to)
-            let ds = v.map { String($0.date.prefix(10)) }.filter { $0.count == 10 }
-            LogStore.i("流水 \(from)~\(to)（\(days) 天）→ \(v.count) 条，实际 \(ds.min() ?? "-")~\(ds.max() ?? "-")")
-            return v
-        }
-    }
+        let api = ykt()
+        let now = Date.now
+        let today = CampusDate.key(now)
+        let monday = CampusDate.key(CampusDate.monday(containing: now))
+        let earliest = TradeRange.start(0, now: now)
 
-    static func spanDays(_ from: String, _ to: String) -> Int {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(identifier: "Asia/Shanghai")
-        guard let a = f.date(from: from), let b = f.date(from: to) else { return 30 }
-        return max(1, (Calendar.current.dateComponents([.day], from: a, to: b).day ?? 29) + 1)
+        if trades.value == nil {
+            trades = TradeCache.load().map { .ok($0) } ?? .loading
+        }
+        if recentTradesDay != today || recentTrades.value == nil { recentTrades = .loading }
+        recentTradesDay = today
+
+        let request = Task {
+            defer { if self.yktApi === api { self.tradeStatsRequest = nil } }
+
+            do {
+                let week = try await withTimeout(25) { try await api.trades(from: monday, to: today) }
+                try Task.checkCancellation()
+                guard self.yktApi === api else { return }
+                guard week.isComplete else { throw XpuError("学校返回的本周流水不完整") }
+                recentTrades = .ok(week.rows)
+            } catch {
+                guard !Task.isCancelled, self.yktApi === api else { return }
+                recentTrades = .err(error.localizedDescription)
+            }
+
+            do {
+                let history = try await withTimeout(45) {
+                    try await api.trades(from: earliest, to: today, maxMonths: TradeRange.maxMonths)
+                }
+                try Task.checkCancellation()
+                guard self.yktApi === api else { return }
+                if history.isComplete {
+                    TradeCache.save(history)
+                    if recentTrades.value == nil { recentTrades = .ok(history.rows) }
+                }
+                trades = .ok(history)
+            } catch {
+                guard !Task.isCancelled, self.yktApi === api else { return }
+                if let history = trades.value {
+                    trades = .ok(TradeHistory(rows: history.rows, isComplete: false))
+                } else {
+                    trades = .err(error.localizedDescription)
+                }
+            }
+        }
+        tradeStatsRequest = request
+        await request.value
     }
 
     /// 官方充值页：走一遍全新 SSO，把落地 URL（带 tid + singleAppId=recharge）交给 WebView
@@ -441,7 +582,7 @@ final class AppViewModel: ObservableObject {
                     let add = Double(now - before) / 100
                     ToastCenter.shared.ok(String(format: "充值成功 +¥%.2f", add))
                     self.cardUser = .ok(u)
-                    self.loadTradesRange(days: self.tradesDays == 0 ? 30 : self.tradesDays)
+                    Task { await self.loadTradeStatistics() }
                     return
                 }
             }
@@ -450,25 +591,25 @@ final class AppViewModel: ObservableObject {
     }
 
     /// 付款码页轮询：扫码付款完成后服务端没有推送，只能比对最新流水
-    private var payWatchOn = false
-    private var payBaseline: Set<String>?
+    private var payWatch: Task<Void, Never>?
 
     func startPayWatch() {
-        payWatchOn = true
-        Task {
-            guard let base = try? await self.ykt().latestTrades() else { return }
-            payBaseline = Set(base.map { $0.journo })
+        guard payWatch == nil, case .loggedIn = auth else { return }
+        let api = ykt()
+        payWatch = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.payWatch = nil } }
+            guard let base = try? await api.latestTrades(), !Task.isCancelled else { return }
+            let baseline = Set(base.map(\.journo))
             for i in 0..<50 {
-                // 前 60 秒 2 秒一轮（扫码后最快出提示），之后退到 6 秒，总共约 5 分钟
-                let gap: UInt64 = i < 30 ? 2_000_000_000 : 6_000_000_000
-                try? await Task.sleep(nanoseconds: gap)
-                guard self.payWatchOn else { return }
-                guard let list = try? await self.ykt().latestTrades(),
-                      let base = self.payBaseline else { continue }
-                if let t = list.first(where: { !base.contains($0.journo) && (Double($0.amt) ?? 0) < 0 }) {
+                try? await Task.sleep(for: .seconds(i < 30 ? 2 : 6))
+                guard !Task.isCancelled, self.yktApi === api else { return }
+                guard let list = try? await api.latestTrades(), !Task.isCancelled else { continue }
+                if let t = list.first(where: { !baseline.contains($0.journo) && (Double($0.amt) ?? 0) < 0 }) {
                     ToastCenter.shared.ok(String(format: "支付成功 ¥%.2f", abs(Double(t.amt) ?? 0)))
                     self.loadCardUser()
-                    self.loadTradesRange(days: self.tradesDays == 0 ? 30 : self.tradesDays)
+                    Task { await self.loadTradeStatistics() }
+                    await self.preparePayCode(force: true)
                     return
                 }
             }
@@ -476,8 +617,8 @@ final class AppViewModel: ObservableObject {
     }
 
     func stopPayWatch() {
-        payWatchOn = false
-        payBaseline = nil
+        payWatch?.cancel()
+        payWatch = nil
     }
 
     /// 年度考核测评（问卷填写）：拿授权码，交给 WebView 打开官方 H5
@@ -530,36 +671,74 @@ final class AppViewModel: ObservableObject {
             return c
         }
     }
-    func loadBathRecords() {
-        var hasCache = false
-        if let c = BathCache.load() {
-            bathRecords = .ok(c.months)
-            hasCache = true
-            LogStore.i("洗澡缓存命中：\(c.months.count) 个月（存于 \(c.savedAt)）")
+    func loadBathRecords() { Task { await refreshBathRecords() } }
+
+    func refreshBathRecords() async {
+        guard case .loggedIn = auth else { return }
+        if let bathRecordsRequest { return await bathRecordsRequest.value }
+        let api = bath()
+        let activeAccount = account
+        if bathRecords.value == nil {
+            if let cached = BathCache.load() {
+                bathRecordsAsOf = cached.savedAt
+                bathRecords = .ok(cached.months)
+            } else {
+                bathRecords = .loading
+            }
         }
-        load(\.bathRecords, silent: hasCache) {
-            let v = try await self.bath().allDebitRecords()
-            BathCache.save(v)
-            return v
+        let request = Task {
+            defer { if !Task.isCancelled { self.bathRecordsRequest = nil } }
+            do {
+                let records = try await withTimeout(45) { try await api.allDebitRecords() }
+                try Task.checkCancellation()
+                guard self.account == activeAccount else { return }
+                BathCache.save(records)
+                bathRecordsAsOf = .now
+                bathRecords = .ok(records)
+            } catch {
+                guard !Task.isCancelled, self.account == activeAccount else { return }
+                if bathRecords.value == nil {
+                    bathRecords = .err(error.localizedDescription)
+                } else {
+                    LogStore.w("洗浴记录刷新失败：\(error.localizedDescription)")
+                }
+            }
         }
+        bathRecordsRequest = request
+        await request.value
     }
 
     // MARK: - 教务
 
     /// 课表数据源用正方，不用门户（门户第 16 周只返回 2 门且教师拼错）；门户只取周次、日期、节次时间
-    func loadTimetable(_ week: Int = 0) {
-        load(\.timetable) {
-            let pw = try await self.portal().week(week)
-            let tt: Timetable
-            if let cached = self.jwTimetable {
-                tt = cached
-            } else {
-                tt = try await self.jw().timetable()
-                self.jwTimetable = tt
-                TimetableCache.save(tt)
-            }
-            return self.buildWeek(pw, tt)
+    func loadTimetable() {
+        guard !timetable.isLoading else { return }
+        load(\.timetable) { try await self.fetchTimetable(week: 0, reuseCurrent: false) }
+    }
+
+    func fetchTimetable(week: Int, reuseCurrent: Bool = true) async throws -> PortalWeek {
+        let reference: PortalWeek
+        if reuseCurrent, let current = timetable.value,
+           let monday = CampusDate.parseDay(current.startDate),
+           monday == CampusDate.monday(containing: .now) {
+            reference = current
+        } else {
+            reference = try await portal().week(includeCourses: false)
         }
+
+        var target = reference
+        if week > 0, week != reference.week, let monday = CampusDate.parseDay(reference.startDate) {
+            target.week = week
+            target.weekName = "第 \(week) 周"
+            target.startDate = CampusDate.key(CampusDate.addingDays((week - reference.week) * 7, to: monday))
+        }
+
+        if let cached = jwTimetable { return buildWeek(target, cached) }
+        let fresh = try await jw().timetable()
+        try Task.checkCancellation()
+        jwTimetable = fresh
+        TimetableCache.save(fresh)
+        return buildWeek(target, fresh)
     }
 
     /// 后台重拉正方课表，与缓存比对：有差异才更新缓存和界面
@@ -579,7 +758,7 @@ final class AppViewModel: ObservableObject {
                     jwTimetable = fresh
                     TimetableCache.save(fresh)
                     LogStore.i("课表后台刷新：有更新，已换缓存")
-                    if let pw = try? await portal().week(0) {
+                    if let pw = try? await portal().week(includeCourses: false) {
                         timetable = .ok(buildWeek(pw, fresh))
                     }
                 }
@@ -703,13 +882,6 @@ final class AppViewModel: ObservableObject {
     func loadLeaves() { load(\.leaves) { try await self.wz().leaves() } }
     func loadLeaveDetail(id: String) { load(\.leaveDetail) { try await self.wz().leaveDetail(leavesId: id) } }
     func loadLeaveTypes() { load(\.leaveTypes) { try await self.wz().leaveTypes() } }
-    func loadLeaveSetting(typeId: String, start: String, end: String, isOut: Int,
-                          province: String = "", city: String = "", street: String = "") {
-        load(\.leaveSetting) {
-            try await self.wz().leaveSetting(leaveTypeId: typeId, startTime: start, endTime: end,
-                                             isOut: isOut, province: province, city: city, street: street)
-        }
-    }
     func loadLeaveProof(id: String) { load(\.leaveProof) { try await self.wz().proof(leavesId: id) } }
 
     func applyLeave(submit: Int, body: [String: Any]) {
@@ -717,7 +889,6 @@ final class AppViewModel: ObservableObject {
     }
     func revokeLeave(id: String) { act("已撤回") { try await self.wz().revokeLeave(id: id) } }
     func deleteLeave(id: String) { act("已删除") { try await self.wz().deleteLeave(leavesId: id) } }
-    func loadLeaveArea() { load(\.leaveArea) { try await self.wz().leaveArea() } }
 
     /// 销假：官方只传 id + terminateGPS（围栏对象），先确认能销
     func terminateLeave(id: String, areaJson: String) {
@@ -746,18 +917,13 @@ final class AppViewModel: ObservableObject {
 
     /// 拉今天的在线记录，用来判断哪台设备还在线
     func loadOnlineToday() {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        let today = f.string(from: Date())
+        let today = CampusDate.key(.now)
         loadOnlineLogs(start: today, end: today)
     }
 
-    /// 离返校：走学工 SSO 后把官方 H5 交给 WebView
-    func openInOut() {
-        load(\.inOut) {
-            let (url, cookies) = try await self.wz().inOutEntry()
-            return OfficialPage(url: url, cookies: cookies, cloudWaterToken: "")
-        }
+    func studentServices() throws -> WzApi {
+        guard case .loggedIn = auth else { throw XpuError("请先登录校园账号") }
+        return wz()
     }
 
     /// 校园网自助系统：解绑设备要在官方页面里点（解绑接口没开放）

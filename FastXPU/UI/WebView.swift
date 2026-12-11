@@ -160,13 +160,19 @@ struct WebViewContainer: UIViewRepresentable {
     var reloadToken: Int = 0
     var onStart: (String) -> Void = { _ in }
     var onFinish: (String) -> Void = { _ in }
+    var studentCookies: [Cookie]? = nil
+    var onFailure: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.userContentController.addUserScript(WebLog.userScript())
-        cfg.userContentController.add(WeakScriptHandler(context.coordinator), name: "xpuLog")
+        if studentCookies != nil {
+            cfg.websiteDataStore = .nonPersistent()
+        } else {
+            cfg.userContentController.addUserScript(WebLog.userScript())
+            cfg.userContentController.add(WeakScriptHandler(context.coordinator), name: "xpuLog")
+        }
         cfg.allowsInlineMediaPlayback = true
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
 
@@ -174,6 +180,26 @@ struct WebViewContainer: UIViewRepresentable {
         wv.customUserAgent = Const.ua
         wv.navigationDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
+
+        if let studentCookies, let host = url.host {
+            let store = cfg.websiteDataStore.httpCookieStore
+            var request = URLRequest(url: url)
+            if let referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+            Task { @MainActor [weak wv] in
+                for cookie in studentCookies {
+                    guard cookie.domain == host || (!cookie.hostOnly && host.hasSuffix("." + cookie.domain)),
+                          cookie.expires.map({ $0 > Date() }) ?? true else { continue }
+                    var properties: [HTTPCookiePropertyKey: Any] = [
+                        .name: cookie.name, .value: cookie.value, .domain: host,
+                        .path: cookie.path, .secure: "TRUE",
+                    ]
+                    if let expires = cookie.expires { properties[.expires] = expires }
+                    if let cookie = HTTPCookie(properties: properties) { await store.setCookie(cookie) }
+                }
+                wv?.load(request)
+            }
+            return wv
+        }
 
         // SSO 的 cookie 注入门户与一卡通两个域
         let store = WKWebsiteDataStore.default().httpCookieStore
@@ -222,14 +248,16 @@ struct WebViewContainer: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             let u = webView.url?.absoluteString ?? ""
-            LogStore.web("\(parent.tag) 开始加载 \(u)")
+            if parent.studentCookies == nil { LogStore.web("\(parent.tag) 开始加载 \(u)") }
             parent.onStart(u)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             let u = webView.url?.absoluteString ?? ""
-            webView.evaluateJavaScript(WebLog.hook)
-            LogStore.web("\(parent.tag) 加载完成 \(u)")
+            if parent.studentCookies == nil {
+                webView.evaluateJavaScript(WebLog.hook)
+                LogStore.web("\(parent.tag) 加载完成 \(u)")
+            }
             parent.onFinish(u)
         }
 
@@ -242,6 +270,10 @@ struct WebViewContainer: UIViewRepresentable {
         }
 
         private func fail(_ webView: WKWebView, _ error: Error) {
+            if let onFailure = parent.onFailure {
+                if (error as NSError).code != NSURLErrorCancelled { onFailure(error.localizedDescription) }
+                return
+            }
             let u = webView.url?.absoluteString ?? ""
             LogStore.e("\(parent.tag) 主文档加载失败 \(u) \(error.localizedDescription)")
             parent.onFinish(u)
@@ -251,6 +283,11 @@ struct WebViewContainer: UIViewRepresentable {
                      decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             let u = action.request.url?.absoluteString ?? ""
+            if parent.studentCookies != nil {
+                let scheme = action.request.url?.scheme
+                decisionHandler(scheme == "https" || scheme == "about" ? .allow : .cancel)
+                return
+            }
             for p in ["alipays:", "weixin:", "wxpay:", "intent:"] where u.hasPrefix(p) {
                 LogStore.web("\(parent.tag) 拉起外部应用 \(u)")
                 if let url = action.request.url { UIApplication.shared.open(url) }
@@ -258,6 +295,17 @@ struct WebViewContainer: UIViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if parent.studentCookies != nil, response.isForMainFrame,
+               let code = (response.response as? HTTPURLResponse)?.statusCode, code >= 400 {
+                parent.onFailure?("学校页面暂时无法打开（HTTP \(code)）")
+                decisionHandler(.cancel)
+            } else {
+                decisionHandler(.allow)
+            }
         }
     }
 }

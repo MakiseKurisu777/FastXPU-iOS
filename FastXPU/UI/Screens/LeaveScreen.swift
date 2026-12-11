@@ -88,11 +88,17 @@ private func actionKey(_ a: Ui<String>) -> String {
 }
 
 /// 请假页内路由：详情 / 凭证 / 申请 / 延期，全部走系统 push（返回按钮 + 侧滑返回）
-enum LeaveRoute: Hashable {
+private enum LeaveRoute: Hashable {
     case detail(String)
     case proof(String)
     case apply
     case delay(String)
+    case supplement(String, LeaveSupplement)
+}
+
+private enum LeaveSupplement: Hashable {
+    case delays, trips
+    var title: String { self == .delays ? "延期信息" : "行程单" }
 }
 
 struct LeaveScreen: View {
@@ -107,73 +113,92 @@ struct LeaveScreen: View {
 
 private struct LeaveListView: View {
     @ObservedObject var vm: AppViewModel
-    @Environment(\.pal) private var pal
 
     var body: some View {
         Group {
             switch vm.leaves {
-            case .ok(let list):
-                if list.isEmpty {
-                    EmptyBox(text: "还没有请假记录")
-                } else {
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            ForEach(list, id: \.id) { l in
-                                NavigationLink(value: LeaveRoute.detail(l.id)) { LeaveCard(l: l) }
-                                    .buttonStyle(PressableStyle())
+            case .ok(let list) where !list.isEmpty:
+                List {
+                    Section("请假记录") {
+                        ForEach(list, id: \.id) { leave in
+                            NavigationLink(value: LeaveRoute.detail(leave.id)) {
+                                LeaveSummaryRow(leave: leave)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 20)
                     }
-                    .refreshable { vm.loadLeaves() }
                 }
+                .listStyle(.insetGrouped)
+                .refreshable { vm.loadLeaves() }
+            case .ok:
+                ContentUnavailableView("暂无请假记录", systemImage: "calendar")
             case .idle, .loading:
-                Loading()
-            case .err(let m):
-                ErrorBox(message: m) { vm.loadLeaves() }
+                Loading(text: "正在读取请假记录…")
+            case .err(let message):
+                ErrorBox(message: message) { vm.loadLeaves() }
             }
         }
-        .background(pal.bg.ignoresSafeArea())
         .navigationTitle("请假")
-        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink(value: LeaveRoute.apply) { Text("申请") }
+                NavigationLink(value: LeaveRoute.apply) {
+                    Label("申请请假", systemImage: "plus")
+                }
             }
         }
         .onAppear { vm.loadLeaves() }
-        // destination 必须和发出 NavigationLink 的视图在同一层，toolbar 里的「申请」才认
-        .navigationDestination(for: LeaveRoute.self) { r in
-            switch r {
+        .navigationDestination(for: LeaveRoute.self) { route in
+            switch route {
             case .detail(let id): LeaveDetailView(vm: vm, id: id)
             case .proof(let id): LeaveProofView(vm: vm, id: id)
             case .apply: LeaveApplyView(vm: vm)
             case .delay(let id): LeaveDelayView(vm: vm, id: id)
+            case .supplement(let id, let kind): LeaveSupplementScreen(vm: vm, id: id, kind: kind)
             }
         }
     }
 }
 
-private struct LeaveCard: View {
-    let l: Leave
+private struct LeaveStatusLabel: View {
+    let status: Int
     @Environment(\.pal) private var pal
 
     var body: some View {
-        SectionCard {
-            HStack {
-                Text(l.leaveType)
-                    .font(.system(size: 16, weight: .medium)).foregroundStyle(pal.ink)
-                Spacer()
-                Text(leaveStatus(l.status))
-                    .font(.system(size: 12)).foregroundStyle(leaveStatusColor(l.status, pal))
+        let tone = leaveStatusColor(status, pal)
+        Text(leaveStatus(status))
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tone)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(tone.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct LeaveSummaryRow: View {
+    let leave: Leave
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let headerLayout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        VStack(alignment: .leading, spacing: 5) {
+            headerLayout {
+                Text(leave.leaveType).font(.headline)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
+                LeaveStatusLabel(status: leave.status)
             }
-            Spacer().frame(height: 8)
-            Row2(label: "开始", value: l.beginTime)
-            Row2(label: "结束", value: l.finalTime)
-            if !l.destination.isEmpty { Row2(label: "去向", value: l.destination) }
-            if !l.reason.isEmpty { Row2(label: "事由", value: l.reason) }
+            Text("\(leave.beginTime) 至 \(leave.finalTime)")
+                .font(.subheadline).foregroundStyle(.secondary)
+            if !leave.reason.isEmpty {
+                Text(leave.reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if !leave.destination.isEmpty {
+                Label(leave.destination, systemImage: "location")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
         }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -185,132 +210,59 @@ private struct LeaveDetailView: View {
     @Environment(\.pal) private var pal
     @Environment(\.dismiss) private var dismiss
     @State private var terminating = false
+    @State private var pending: Decision?
+
+    private enum Decision: String, Identifiable {
+        case pdf = "下载假条"
+        case revoke = "撤回请假"
+        case delete = "删除请假"
+        var id: String { rawValue }
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
+        Group {
             switch vm.leaveDetail {
-            case .ok(let lv):
-                ScrollView {
-                    VStack(spacing: 12) {
-                        SectionCard {
-                            HStack {
-                                Text(lv.leaveType)
-                                    .font(.system(size: 18, weight: .medium)).foregroundStyle(pal.ink)
-                                Spacer()
-                                Text(leaveStatus(lv.status))
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(leaveStatusColor(lv.status, pal))
-                            }
-                            Spacer().frame(height: 8)
-                            Row2(label: "开始", value: lv.beginTime)
-                            Row2(label: "结束", value: lv.endTime)
-                            Row2(label: "是否出校", value: lv.isOutSchool == 1 ? "是" : "否")
-                            if !lv.destination.isEmpty { Row2(label: "去向", value: lv.destination) }
-                            Row2(label: "事由", value: lv.reason.isEmpty ? "-" : lv.reason)
-                            Row2(label: "紧急联系", value: lv.emergencyContact.isEmpty ? "-" : lv.emergencyContact)
-                            Row2(label: "提交时间", value: lv.submitTime.isEmpty ? "-" : lv.submitTime)
-                            Row2(label: "请假位置", value: lv.leaveLocation.isEmpty ? "-" : lv.leaveLocation)
-                            if !lv.accessory.isEmpty { Row2(label: "附件", value: "\(lv.accessory.count) 个") }
-                        }
-
-                        SectionCard {
-                            CardTitle(text: "学生信息")
-                            Spacer().frame(height: 6)
-                            Row2(label: "姓名", value: lv.name)
-                            Row2(label: "学号", value: lv.number)
-                            Row2(label: "学院", value: lv.college)
-                            Row2(label: "班级", value: lv.classesName)
-                            Row2(label: "宿舍",
-                                 value: "\(lv.location) \(lv.dorm)".trimmingCharacters(in: .whitespaces))
-                        }
-
-                        ApproveCard(list: lv.approves, teacherName: lv.teacherName, teacherPhone: lv.teacherPhone)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+            case .ok(let leave) where leave.id == id:
+                List {
+                    information(leave)
+                    relatedRecords(leave)
+                    approval(leave)
+                    studentInformation(leave)
+                    actions(leave)
                 }
-                .frame(maxHeight: .infinity)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    switch vm.action {
-                    case .err(let m): Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    case .loading: Text("提交中…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-                    default: EmptyView()
-                    }
-                    switch vm.pdf {
-                    case .ok(let p):
-                        Text("假条已发到邮箱").font(.system(size: 13)).foregroundStyle(pal.ok)
-                        Text("文件 \(p.0)").font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                        if !p.1.isEmpty {
-                            Text("解压密码 \(p.1)").font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                        }
-                    case .err(let m): Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    case .loading: Text("正在发假条…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-                    case .idle: EmptyView()
-                    }
-
-                    if canTerminate(lv.status) {
-                        PrimaryButton(terminating ? "定位中…" : "销假", enabled: !terminating) {
-                            if GeoFetcher.shared.hasPermission() {
-                                if vm.leaveArea.value != nil { terminating = true } else { vm.loadLeaveArea() }
-                            } else {
-                                Task { @MainActor in
-                                    await GeoFetcher.shared.requestPermission()
-                                    if GeoFetcher.shared.hasPermission() {
-                                        if vm.leaveArea.value != nil { terminating = true } else { vm.loadLeaveArea() }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if canProof(lv.status) {
-                        NavigationLink(value: LeaveRoute.proof(id)) {
-                            Text("查看凭证")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(pal.ink)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .overlay(RoundedRectangle(cornerRadius: Shape.s).stroke(pal.divider, lineWidth: 1))
-                        }
-                        .buttonStyle(PressableStyle())
-                    }
-                    if canPdf(lv.status) {
-                        GhostButton("假条发到邮箱") { vm.sendLeavePdf(id: id) }
-                    }
-                    if canDelay(lv.status) {
-                        NavigationLink(value: LeaveRoute.delay(id)) {
-                            Text("延期")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(pal.ink)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 48)
-                                .overlay(RoundedRectangle(cornerRadius: Shape.s).stroke(pal.divider, lineWidth: 1))
-                        }
-                        .buttonStyle(PressableStyle())
-                    }
-                    if canRevoke(lv.status) && lv.leaveType != "集体请假" {
-                        GhostButton("撤回") { vm.revokeLeave(id: id) }
-                    }
-                    if canDelete(lv.status) {
-                        GhostButton("删除") { vm.deleteLeave(id: id) }
-                    }
-                }
-                .padding(16)
-            case .idle, .loading:
-                Loading()
-            case .err(let m):
-                ErrorBox(message: m) { vm.loadLeaveDetail(id: id) }
+                .listStyle(.insetGrouped)
+                .refreshable { vm.loadLeaveDetail(id: id) }
+            case .idle, .loading, .ok:
+                Loading(text: "正在读取请假详情…")
+            case .err(let message):
+                ErrorBox(message: message) { vm.loadLeaveDetail(id: id) }
             }
         }
-        .background(pal.bg.ignoresSafeArea())
         .navigationTitle("请假详情")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { vm.loadLeaveDetail(id: id) }
-        .onChange(of: terminating) { _, t in
-            if t { Task { @MainActor in await doTerminate() } }
+        .onAppear {
+            vm.clearPdf()
+            if !vm.action.isLoading { vm.clearAction() }
+            vm.loadLeaveDetail(id: id)
         }
-        .onChange(of: actionKey(vm.action)) { _, k in
-            if k.hasPrefix("ok:") {
+        .alert(item: $pending) { decision in
+            switch decision {
+            case .pdf:
+                Alert(title: Text(decision.rawValue), message: Text("假条将发送到学工系统已绑定的邮箱。"),
+                      primaryButton: .default(Text("发送")) { vm.sendLeavePdf(id: id) },
+                      secondaryButton: .cancel(Text("取消")))
+            case .revoke:
+                Alert(title: Text(decision.rawValue),
+                      primaryButton: .destructive(Text("撤回")) { vm.revokeLeave(id: id) },
+                      secondaryButton: .cancel(Text("取消")))
+            case .delete:
+                Alert(title: Text(decision.rawValue),
+                      primaryButton: .destructive(Text("删除")) { vm.deleteLeave(id: id) },
+                      secondaryButton: .cancel(Text("取消")))
+            }
+        }
+        .onChange(of: actionKey(vm.action)) { _, key in
+            if key.hasPrefix("ok:") {
                 vm.clearAction()
                 vm.loadLeaves()
                 dismiss()
@@ -318,68 +270,328 @@ private struct LeaveDetailView: View {
         }
     }
 
-    /// 销假：官方流程是 getArea 拿围栏 -> 地图组件定位 -> terminateLeaves{id, terminateGPS: 围栏 JSON}
-    @MainActor
-    private func doTerminate() async {
-        guard let a = vm.leaveArea.value else {
-            vm.loadLeaveArea()
-            terminating = false
-            return
-        }
-        do {
-            let f = try await Geo.fix()
-            let inside: Bool
-            if a.shape == 1 {
-                let pts = parsePolygon(a.polygonJson)
-                inside = pts != nil && inPolygon(lat: f.latitude, lng: f.longitude, pts: pts!)
-            } else {
-                inside = Geo.distanceMeters(f.latitude, f.longitude, a.latitude, a.longitude) <= Double(a.radius)
+    @ViewBuilder
+    private func information(_ leave: LeaveDetail) -> some View {
+        Section {
+            LabeledContent {
+                LeaveStatusLabel(status: leave.status)
+            } label: {
+                Text(leave.leaveType.isEmpty ? "请假" : leave.leaveType).font(.headline)
             }
-            if inside { vm.terminateLeave(id: id, areaJson: a.raw) } else { vm.clearAction() }
-        } catch {
-            vm.clearAction()
+            LabeledContent("开始时间", value: leave.beginTime)
+            LabeledContent("结束时间", value: leave.endTime)
+            LabeledContent("是否出校", value: leave.isOutSchool == 1 ? "是" : "否")
+            if !leave.destination.isEmpty { LabeledContent("去向", value: leave.destination) }
+            if !leave.emergencyContact.isEmpty { LabeledContent("紧急联系人", value: leave.emergencyContact) }
+            if !leave.submitTime.isEmpty { LabeledContent("提交时间", value: leave.submitTime) }
+            if !leave.leaveLocation.isEmpty { LabeledContent("请假位置", value: leave.leaveLocation) }
         }
-        terminating = false
-    }
-}
-
-private struct ApproveCard: View {
-    let list: [LeaveApprove]
-    let teacherName: String
-    let teacherPhone: String
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        SectionCard {
-            CardTitle(text: "审批流程")
-            Spacer().frame(height: 6)
-            if list.isEmpty {
-                Row2(label: "审批人", value: teacherName.isEmpty ? "-" : teacherName)
-                if !teacherPhone.isEmpty { Row2(label: "联系电话", value: teacherPhone) }
-            } else {
-                ForEach(Array(list.enumerated()), id: \.offset) { i, a in
-                    if i > 0 { ThinDivider() }
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(a.name).font(.system(size: 14)).foregroundStyle(pal.ink)
-                            Text(a.userType).font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                            Spacer()
-                            Text(a.isPass == 20 ? "已通过" : (a.isPass == 61 ? "已退回" : (a.isPass == 10 ? "待审核" : "")))
-                                .font(.system(size: 12))
-                                .foregroundStyle(a.isPass == 20 ? pal.ok : (a.isPass == 61 ? pal.bad : pal.warn))
-                        }
-                        if !a.createTime.isEmpty {
-                            Text(a.createTime).font(.system(size: 12)).foregroundStyle(pal.inkFaint)
-                        }
-                        if !a.context.isEmpty {
-                            Text(a.context).font(.system(size: 12)).foregroundStyle(pal.inkSub)
-                        }
+        if !leave.reason.isEmpty {
+            Section("请假事由") { Text(leave.reason).textSelection(.enabled) }
+        }
+        if !leave.attachments.isEmpty {
+            Section("附件") {
+                ForEach(Array(leave.attachments.enumerated()), id: \.element) { index, url in
+                    NavigationLink {
+                        StudentWebScreen(vm: vm, attachment: url)
+                    } label: {
+                        Label("附件 \(index + 1)", systemImage: "paperclip")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 8)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func relatedRecords(_ leave: LeaveDetail) -> some View {
+        Section("相关记录") {
+            NavigationLink(value: LeaveRoute.supplement(id, .delays)) {
+                Label("延期信息", systemImage: "calendar.badge.clock")
+            }
+            NavigationLink(value: LeaveRoute.supplement(id, .trips)) {
+                Label("行程单", systemImage: "map")
+            }
+            if canProof(leave.status) {
+                NavigationLink(value: LeaveRoute.proof(id)) {
+                    Label("请假凭证", systemImage: "qrcode")
+                }
+            }
+        }
+        if !leave.terminatedAt.isEmpty || !leave.terminatedBy.isEmpty {
+            Section("销假详情") {
+                if !leave.terminatedBy.isEmpty { LabeledContent("销假人", value: leave.terminatedBy) }
+                if !leave.terminatedAt.isEmpty { LabeledContent("销假时间", value: leave.terminatedAt) }
+            }
+        }
+    }
+
+    private func approval(_ leave: LeaveDetail) -> some View {
+        Section("审批流程") {
+            if leave.approves.isEmpty {
+                if !leave.teacherName.isEmpty { LabeledContent("审批人", value: leave.teacherName) }
+                if !leave.teacherPhone.isEmpty { LabeledContent("联系电话", value: leave.teacherPhone) }
+                if leave.teacherName.isEmpty && leave.teacherPhone.isEmpty {
+                    Text("暂无审批记录").foregroundStyle(.secondary)
+                }
+            } else {
+                ForEach(Array(leave.approves.enumerated()), id: \.offset) { _, record in
+                    ApprovalRow(record: record)
+                }
+            }
+        }
+    }
+
+    private func studentInformation(_ leave: LeaveDetail) -> some View {
+        Section {
+            DisclosureGroup("学生信息") {
+                LabeledContent("姓名", value: leave.name)
+                LabeledContent("学号", value: leave.number)
+                LabeledContent("学院", value: leave.college)
+                LabeledContent("班级", value: leave.classesName)
+                LabeledContent("宿舍", value: [leave.location, leave.dorm].filter { !$0.isEmpty }.joined(separator: " "))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func actions(_ leave: LeaveDetail) -> some View {
+        let status = leave.status
+        let mayRevoke = canRevoke(status) && leave.leaveType != "集体请假"
+        if canTerminate(status) || canPdf(status) || canDelay(status) || mayRevoke || canDelete(status)
+            || vm.action.error != nil || vm.pdf.error != nil {
+            Section("办理") {
+                if canTerminate(status) {
+                    Button {
+                        Task { await doTerminate() }
+                    } label: {
+                        Label(terminating ? "正在定位…" : "销假", systemImage: "checkmark.circle")
+                    }
+                    .disabled(terminating || vm.action.isLoading)
+                }
+                if canDelay(status) {
+                    NavigationLink(value: LeaveRoute.delay(id)) {
+                        Label("申请延期", systemImage: "calendar.badge.plus")
+                    }
+                }
+                if canPdf(status) {
+                    Button { pending = .pdf } label: { Label("下载假条", systemImage: "envelope") }
+                        .disabled(vm.pdf.isLoading)
+                }
+                if mayRevoke {
+                    Button("撤回请假", role: .destructive) { pending = .revoke }
+                        .disabled(vm.action.isLoading)
+                }
+                if canDelete(status) {
+                    Button("删除记录", role: .destructive) { pending = .delete }
+                        .disabled(vm.action.isLoading)
+                }
+                if vm.action.isLoading { ProgressView("正在提交…") }
+                if vm.pdf.isLoading { ProgressView("正在发送假条…") }
+                if let message = vm.action.error ?? vm.pdf.error {
+                    Text(message).font(.footnote).foregroundStyle(pal.bad)
+                }
+                if let result = vm.pdf.value {
+                    Label("假条已发送到邮箱", systemImage: "checkmark.circle.fill").foregroundStyle(pal.ok)
+                    if !result.0.isEmpty { LabeledContent("文件", value: result.0) }
+                    if !result.1.isEmpty { LabeledContent("解压密码", value: result.1).textSelection(.enabled) }
+                }
+            }
+        }
+    }
+
+    /// 销假：官方流程是 getArea 拿围栏 -> 地图组件定位 -> terminateLeaves{id, terminateGPS: 围栏 JSON}
+    @MainActor
+    private func doTerminate() async {
+        guard !terminating else { return }
+        terminating = true
+        defer { terminating = false }
+        do {
+            if !GeoFetcher.shared.hasPermission() { await GeoFetcher.shared.requestPermission() }
+            guard GeoFetcher.shared.hasPermission() else { throw XpuError("需要定位权限才能销假") }
+            let a = try await vm.studentServices().leaveArea()
+            let f = try await Geo.fix()
+            let inside: Bool
+            if a.shape == 1 {
+                guard let points = parsePolygon(a.polygonJson), points.count >= 3 else {
+                    throw XpuError("学校未返回有效的销假范围")
+                }
+                inside = inPolygon(lat: f.latitude, lng: f.longitude, pts: points)
+            } else {
+                inside = Geo.distanceMeters(f.latitude, f.longitude, a.latitude, a.longitude) <= Double(a.radius)
+            }
+            guard inside else { throw XpuError("当前位置不在学校允许的销假范围内") }
+            vm.terminateLeave(id: id, areaJson: a.raw)
+        } catch {
+            vm.action = .err(error.localizedDescription)
+        }
+    }
+}
+
+private struct LeaveSupplementScreen: View {
+    let vm: AppViewModel
+    let id: String
+    let kind: LeaveSupplement
+    @State private var data: Ui<Records> = .idle
+    @State private var retry = 0
+
+    private enum Records {
+        case delays([String])
+        case trips([LeaveTrip])
+    }
+
+    var body: some View {
+        List {
+            Section {
+                switch data {
+                case .idle, .loading:
+                    ProgressView("正在读取\(kind.title)…")
+                case .err(let message):
+                    Text(message).foregroundStyle(.secondary)
+                    Button("重新加载") { retry += 1 }
+                case .ok(.delays(let delays)):
+                    if delays.isEmpty { Text("暂无延期记录").foregroundStyle(.secondary) }
+                    ForEach(Array(delays.enumerated()), id: \.element) { index, recordID in
+                        NavigationLink("第 \(index + 1) 次延期") {
+                            LeaveSavedRecordScreen(vm: vm, id: recordID, kind: .delays)
+                        }
+                    }
+                case .ok(.trips(let trips)):
+                    if trips.isEmpty { Text("暂无行程记录").foregroundStyle(.secondary) }
+                    ForEach(trips) { trip in
+                        NavigationLink {
+                            LeaveSavedRecordScreen(vm: vm, id: trip.id, kind: .trips)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                let cities = [trip.startCity, trip.endCity].filter { !$0.isEmpty }
+                                Text(cities.isEmpty ? trip.vehicle : cities.joined(separator: " 至 "))
+                                Text([trip.vehicle, trip.startTime].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            if kind == .trips {
+                Section {
+                    NavigationLink {
+                        StudentWebScreen(vm: vm, title: "学校请假页面", path: "/h5/mobile/leave2/index/publish")
+                    } label: {
+                        Label("到学校请假页面管理行程", systemImage: "arrow.up.right.square")
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(kind.title)
+        .refreshable { await load() }
+        .task(id: retry) { await load() }
+    }
+
+    private func load() async {
+        guard !data.isLoading else { return }
+        data = .loading
+        do {
+            let api = try vm.studentServices()
+            let result: Records
+            switch kind {
+            case .delays: result = .delays(try await api.delayList(leavesId: id))
+            case .trips: result = .trips(try await api.leaveTrips(leavesId: id))
+            }
+            data = Task.isCancelled ? .idle : .ok(result)
+        } catch {
+            data = Task.isCancelled ? .idle : .err(error.localizedDescription)
+        }
+    }
+}
+
+private struct LeaveSavedRecordScreen: View {
+    let vm: AppViewModel
+    let id: String
+    let kind: LeaveSupplement
+    @State private var data: Ui<Record> = .idle
+    @State private var retry = 0
+
+    private enum Record {
+        case delay(LeaveDetail)
+        case trip(LeaveTrip)
+    }
+
+    var body: some View {
+        List {
+            switch data {
+            case .idle, .loading:
+                ProgressView("正在读取详情…")
+            case .err(let message):
+                Text(message).foregroundStyle(.secondary)
+                Button("重新加载") { retry += 1 }
+            case .ok(.delay(let detail)):
+                Section("延期详情") {
+                    LabeledContent("状态", value: leaveStatus(detail.status))
+                    LabeledContent("开始", value: detail.beginTime)
+                    LabeledContent("结束", value: detail.endTime)
+                    LabeledContent("延期位置", value: detail.leaveLocation)
+                    if !detail.reason.isEmpty { Text(detail.reason) }
+                }
+                if !detail.approves.isEmpty {
+                    Section("审批记录") {
+                        ForEach(Array(detail.approves.enumerated()), id: \.offset) { _, approval in
+                            ApprovalRow(record: approval)
+                        }
+                    }
+                }
+            case .ok(.trip(let trip)):
+                Section("行程详情") {
+                    LabeledContent("交通工具", value: trip.vehicle)
+                    if !trip.number.isEmpty { LabeledContent("车次／班次", value: trip.number) }
+                    if !trip.station.isEmpty { LabeledContent("到达站", value: trip.station) }
+                    LabeledContent("出发城市", value: trip.startCity)
+                    LabeledContent("到达城市", value: trip.endCity)
+                    LabeledContent("开始时间", value: trip.startTime)
+                    LabeledContent("结束时间", value: trip.endTime)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(kind == .delays ? "延期详情" : "行程详情")
+        .task(id: retry) {
+            data = .loading
+            do {
+                let api = try vm.studentServices()
+                let result: Record
+                switch kind {
+                case .delays: result = .delay(try await api.leaveDetail(leavesId: id))
+                case .trips: result = .trip(try await api.leaveTrip(id: id))
+                }
+                data = Task.isCancelled ? .idle : .ok(result)
+            } catch {
+                data = Task.isCancelled ? .idle : .err(error.localizedDescription)
+            }
+        }
+    }
+}
+
+private struct ApprovalRow: View {
+    let record: LeaveApprove
+    @Environment(\.pal) private var pal
+
+    var body: some View {
+        let name = [record.name, record.userType].filter { !$0.isEmpty }.joined(separator: " · ")
+        let status: (String, Color) = switch record.isPass {
+        case 20: ("已通过", pal.ok)
+        case 61: ("已退回", pal.bad)
+        case 10: ("待审核", pal.warn)
+        default: ("", .secondary)
+        }
+        VStack(alignment: .leading, spacing: 5) {
+            LabeledContent {
+                if !status.0.isEmpty { Text(status.0).font(.footnote).foregroundStyle(status.1) }
+            } label: {
+                Text(name).font(.subheadline.weight(.semibold))
+            }
+            if !record.createTime.isEmpty { Text(record.createTime).font(.footnote).foregroundStyle(.secondary) }
+            if !record.context.isEmpty { Text(record.context).font(.subheadline) }
+        }
+        .padding(.vertical, 3)
     }
 }
 
@@ -430,11 +642,10 @@ private struct LeaveProofView: View {
                             if d.isOutSchool == 1 { Row2(label: "出校地点", value: d.outSchoolLocation) }
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
+                    .screenContent(maxWidth: 580)
                 }
             case .idle, .loading:
-                Loading()
+                Loading(text: "正在读取请假凭证…")
             case .err(let m):
                 ErrorBox(message: m) { vm.loadLeaveProof(id: id) }
             }
@@ -454,79 +665,148 @@ private struct LeaveProofView: View {
     }
 }
 
-// MARK: - 日期选择
+// MARK: - 请假表单
 
-private struct DatePickSheet: View {
-    let initial: Date
-    let onPick: (Date) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var date: Date
+private func roundToHour(_ date: Date) -> Date {
+    Calendar.current.dateInterval(of: .hour, for: date)?.start ?? date
+}
 
-    init(initial: Date, onPick: @escaping (Date) -> Void) {
-        self.initial = initial
-        self.onPick = onPick
-        _date = State(initialValue: initial)
+private func parseLeaveDate(_ value: String) -> Date? {
+    dtShow.date(from: String(value.replacingOccurrences(of: "T", with: " ").prefix(16)))
+}
+
+private struct LeaveSettingsQuery: Hashable {
+    let type: String
+    let start: String
+    let end: String
+    let isOut: Bool
+    var province = ""
+    var city = ""
+    var street = ""
+}
+
+private struct LeaveSettingsView<Content: View>: View {
+    let vm: AppViewModel
+    let query: LeaveSettingsQuery?
+    @ViewBuilder let content: (Ui<LeaveSetting>) -> Content
+    @State private var result: Ui<LeaveSetting> = .idle
+    @State private var loadedQuery: LeaveSettingsQuery?
+    @State private var retry = 0
+
+    private struct Request: Hashable {
+        let query: LeaveSettingsQuery?
+        let retry: Int
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button("取消") { dismiss() }
-                Spacer()
-                Button("确定") {
-                    onPick(date)
-                    dismiss()
-                }
-            }
-            .padding()
-            DatePicker("", selection: $date, displayedComponents: [.date])
-                .datePickerStyle(.graphical)
-                .labelsHidden()
-            Spacer()
+        content(query == nil ? .idle : (loadedQuery == query ? result : .loading))
+            .task(id: Request(query: query, retry: retry)) { await load() }
+            .refreshable { retry += 1 }
+    }
+
+    private func load() async {
+        guard let query else {
+            loadedQuery = nil
+            result = .idle
+            return
         }
-        .presentationDetents([.medium])
+        loadedQuery = query
+        result = .loading
+        do {
+            try await Task.sleep(for: .milliseconds(240))
+            let setting = try await vm.studentServices().leaveSetting(
+                leaveTypeId: query.type, startTime: query.start, endTime: query.end,
+                isOut: query.isOut ? 1 : 0, province: query.province, city: query.city, street: query.street)
+            if !Task.isCancelled, loadedQuery == query { result = .ok(setting) }
+        } catch {
+            if !Task.isCancelled, loadedQuery == query { result = .err(error.localizedDescription) }
+        }
     }
 }
 
-/// 只换年月日，保留原来的时分（对齐 Android：点时间只改日期，小时固定）
-private func withDay(_ picked: Date, keep: Date) -> Date {
-    let c = Calendar.current
-    var out = c.dateComponents([.year, .month, .day], from: picked)
-    let t = c.dateComponents([.hour, .minute], from: keep)
-    out.hour = t.hour
-    out.minute = t.minute
-    out.second = 0
-    return c.date(from: out) ?? picked
+private struct LeaveApprovalSection: View {
+    let vm: AppViewModel
+    let setting: Ui<LeaveSetting>
+
+    var body: some View {
+        Section("审批") {
+            switch setting {
+            case .idle:
+                Text("选择类型和时段后显示审批人").foregroundStyle(.secondary)
+            case .loading:
+                ProgressView("正在读取审批设置…")
+            case .err(let message):
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+            case .ok(let value):
+                if value.teachers.isEmpty {
+                    Text("学校暂未返回审批人").foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(value.teachers.enumerated()), id: \.offset) { _, teacher in
+                        LabeledContent(teacher.userType.isEmpty ? "审批人" : teacher.userType, value: teacher.name)
+                    }
+                }
+                if !value.fields.isEmpty { schoolForm }
+            }
+        }
+    }
+
+    private var schoolForm: some View {
+        NavigationLink {
+            StudentWebScreen(vm: vm, title: "学校请假", path: "/h5/mobile/leave2/index/publish")
+        } label: {
+            Label("填写学校表单与附件", systemImage: "paperclip")
+        }
+    }
 }
 
-private func roundToHour(_ d: Date) -> Date {
-    let c = Calendar.current
-    var dc = c.dateComponents([.year, .month, .day, .hour], from: d)
-    dc.minute = 0
-    dc.second = 0
-    return c.date(from: dc) ?? d
-}
+private struct LeaveLocationRow: View {
+    @Binding var location: String
+    @State private var locating = false
+    @State private var failure: String?
 
-private func atHour(_ d: Date, _ h: Int) -> Date {
-    let c = Calendar.current
-    var dc = c.dateComponents([.year, .month, .day], from: d)
-    dc.hour = h
-    dc.minute = 0
-    dc.second = 0
-    return c.date(from: dc) ?? d
-}
+    var body: some View {
+        Button {
+            Task { await locate() }
+        } label: {
+            LabeledContent {
+                if locating {
+                    ProgressView().accessibilityLabel("正在定位")
+                } else {
+                    Text(location.isEmpty ? "获取位置" : location)
+                        .multilineTextAlignment(.trailing)
+                        .foregroundStyle(location.isEmpty ? Color.accentColor : .secondary)
+                }
+            } label: {
+                Label("当前位置", systemImage: "location")
+            }
+        }
+        .disabled(locating)
+        .task {
+            if location.isEmpty && GeoFetcher.shared.hasPermission() { await locate() }
+        }
+        if let failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
+    }
 
-// MARK: - 申请
+    private func locate() async {
+        guard !locating else { return }
+        locating = true
+        failure = nil
+        defer { locating = false }
+        if !GeoFetcher.shared.hasPermission() { await GeoFetcher.shared.requestPermission() }
+        do { location = try await Geo.fix().address }
+        catch { failure = error.localizedDescription }
+    }
+}
 
 private struct LeaveApplyView: View {
     @ObservedObject var vm: AppViewModel
-    @Environment(\.pal) private var pal
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.pal) private var pal
 
     @State private var typeId = ""
-    @State private var typeName = ""
     @State private var start = roundToHour(Date().addingTimeInterval(3600))
-    @State private var end = atHour(Date().addingTimeInterval(86400), 18)
+    @State private var end = Calendar.current.date(bySettingHour: 18, minute: 0, second: 0,
+                                                   of: Date().addingTimeInterval(86400)) ?? Date()
     @State private var isOut = false
     @State private var province = ""
     @State private var city = ""
@@ -534,357 +814,227 @@ private struct LeaveApplyView: View {
     @State private var reason = ""
     @State private var contact = ""
     @State private var location = ""
-    @State private var picking: Int? = nil   // 1 开始 / 2 结束
+    @State private var submitted = false
+
+    private var query: LeaveSettingsQuery? {
+        guard !typeId.isEmpty, end > start else { return nil }
+        return LeaveSettingsQuery(type: typeId, start: dtFull.string(from: start), end: dtFull.string(from: end),
+                                  isOut: isOut, province: isOut ? province : "",
+                                  city: isOut ? city : "", street: isOut ? street : "")
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    SectionCard {
-                        CardTitle(text: "请假类型")
-                        Spacer().frame(height: 8)
-                        switch vm.leaveTypes {
-                        case .ok(let list):
-                            ForEach(list, id: \.id) { ty in
-                                TypeRow(t: ty, selected: ty.id == typeId) {
-                                    typeId = ty.id
-                                    typeName = ty.name
-                                }
-                            }
-                        case .idle, .loading:
-                            Loading().frame(height: 80)
-                        case .err(let m):
-                            Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        }
-                    }
-
-                    SectionCard {
-                        CardTitle(text: "起止时间")
-                        Spacer().frame(height: 8)
-                        Row2(label: "开始", value: dtShow.string(from: start)) { picking = 1 }
-                        Row2(label: "结束", value: dtShow.string(from: end)) { picking = 2 }
-                        Spacer().frame(height: 4)
-                        Text("点时间可改日期，小时固定；需要更细的时间到官方 App 里调")
-                            .font(.system(size: 11)).foregroundStyle(pal.inkFaint)
-                    }
-
-                    SectionCard {
-                        HStack {
-                            Text("出校")
-                                .font(.system(size: 15, weight: .semibold)).foregroundStyle(pal.ink)
-                            Spacer()
-                            Toggle("", isOn: $isOut).labelsHidden()
-                        }
-                        if isOut {
-                            Spacer().frame(height: 10)
-                            Field(title: "省", text: $province)
-                            Spacer().frame(height: 8)
-                            Field(title: "市", text: $city)
-                            Spacer().frame(height: 8)
-                            Field(title: "详细地址", text: $street)
-                        }
-                    }
-
-                    SectionCard {
-                        CardTitle(text: "事由与联系")
-                        Spacer().frame(height: 10)
-                        Field(title: "请假事由", text: $reason, minHeight: 84)
-                        Spacer().frame(height: 8)
-                        Field(title: "紧急联系人电话", text: $contact)
-                    }
-
-                    SectionCard {
-                        CardTitle(text: "审批人")
-                        Spacer().frame(height: 6)
-                        switch vm.leaveSetting {
-                        case .ok(let s):
-                            if s.teachers.isEmpty {
-                                EmptyBox(text: "选好类型和时间后自动带出")
-                            } else {
-                                ForEach(Array(s.teachers.enumerated()), id: \.offset) { i, t in
-                                    if i > 0 { ThinDivider() }
-                                    Row2(label: t.userType.isEmpty ? "审批人" : t.userType, value: t.name)
-                                }
-                            }
-                        case .loading:
-                            Text("加载中…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-                        case .err(let m):
-                            Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        case .idle:
-                            EmptyBox(text: "选好类型后自动带出")
-                        }
+        LeaveSettingsView(vm: vm, query: query) { phase in
+            let setting = phase.value
+            let ready = query != nil && setting != nil
+                && !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !contact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !vm.action.isLoading
+            Form {
+                requestFields
+                Section("事由与联系") {
+                    TextField("请假事由", text: $reason, axis: .vertical)
+                        .lineLimit(3...6)
+                    TextField("紧急联系人电话", text: $contact)
+                        .keyboardType(.phonePad)
+                        .textContentType(.telephoneNumber)
+                    LeaveLocationRow(location: $location)
+                }
+                LeaveApprovalSection(vm: vm, setting: phase)
+                if submitted && (vm.action.isLoading || vm.action.error != nil) {
+                    Section {
+                        if vm.action.isLoading { ProgressView("正在提交…") }
+                        if let error = vm.action.error { Text(error).foregroundStyle(pal.bad) }
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
             }
-            .frame(maxHeight: .infinity)
-
-            VStack(alignment: .leading, spacing: 8) {
-                switch vm.action {
-                case .err(let m): Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                case .loading: Text("提交中…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-                default: EmptyView()
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("存草稿") { if let setting { submit(0, setting: setting) } }
+                        .disabled(!ready)
                 }
-                let ready = !typeId.isEmpty && !reason.isEmpty && !contact.isEmpty
-                    && vm.leaveSetting.value != nil && end > start
-                PrimaryButton("提交", enabled: ready) { submit(1) }
-                GhostButton("存草稿", enabled: ready) { submit(0) }
             }
-            .padding(16)
+            .safeAreaInset(edge: .bottom) {
+                PrimaryButton("提交请假", enabled: ready) {
+                    if let setting { submit(1, setting: setting) }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.bar)
+            }
         }
-        .background(pal.bg.ignoresSafeArea())
         .navigationTitle("申请请假")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             vm.loadLeaveTypes()
-            Task { @MainActor in
-                if let f = try? await Geo.fix() { location = f.address }
-            }
+            if !vm.action.isLoading { vm.clearAction() }
         }
-        .onChange(of: typeId) { _, _ in reloadSetting() }
-        .onChange(of: start) { _, _ in reloadSetting() }
-        .onChange(of: end) { _, _ in reloadSetting() }
-        .onChange(of: isOut) { _, _ in reloadSetting() }
-        .onChange(of: actionKey(vm.action)) { _, k in
-            if k.hasPrefix("ok:") {
+        .onChange(of: actionKey(vm.action)) { _, key in
+            if submitted && key.hasPrefix("ok:") {
                 vm.clearAction()
                 vm.loadLeaves()
                 dismiss()
             }
         }
-        .sheet(item: Binding(get: { picking.map { PickerTag(rawValue: $0) } }, set: { picking = $0?.rawValue })) { tag in
-            DatePickSheet(initial: tag.rawValue == 1 ? start : end) { d in
-                if tag.rawValue == 1 { start = withDay(d, keep: start) } else { end = withDay(d, keep: end) }
+    }
+
+    private var requestFields: some View {
+        Section("请假信息") {
+            switch vm.leaveTypes {
+            case .ok(let types):
+                Picker("请假类型", selection: $typeId) {
+                    Text("请选择").tag("")
+                    ForEach(types, id: \.id) { Text($0.name).tag($0.id) }
+                }
+                .pickerStyle(.navigationLink)
+            case .idle, .loading:
+                ProgressView("正在读取假别…")
+            case .err(let message):
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+                Button("重新读取假别") { vm.loadLeaveTypes() }
+            }
+            DatePicker("开始时间", selection: $start)
+            DatePicker("结束时间", selection: $end)
+            if end <= start {
+                Text("结束时间须晚于开始时间").font(.footnote).foregroundStyle(pal.bad)
+            }
+            Toggle("是否出校", isOn: $isOut)
+            if isOut {
+                TextField("省", text: $province)
+                TextField("市", text: $city)
+                TextField("详细地址", text: $street)
             }
         }
     }
 
-    /// 类型/时间/是否出校 任一变化都要重新拉审批人和动态表单
-    private func reloadSetting() {
-        guard !typeId.isEmpty else { return }
-        vm.loadLeaveSetting(typeId: typeId,
-                            start: dtFull.string(from: start),
-                            end: dtFull.string(from: end),
-                            isOut: isOut ? 1 : 0,
-                            province: province, city: city, street: street)
-    }
-
-    private func submit(_ save: Int) {
-        guard let s = vm.leaveSetting.value else { reloadSetting(); return }
-        let teacher = s.teachers.first
+    private func submit(_ mode: Int, setting: LeaveSetting) {
+        guard let query, let type = vm.leaveTypes.value?.first(where: { $0.id == typeId }) else { return }
         var body: [String: Any] = [
             "id": "",
-            "leaveTypeId": typeId,
-            "leaveType": typeName,
-            "leaveSettingId": s.id,
-            "beginTime": dtFull.string(from: start),
-            "endTime": dtFull.string(from: end),
+            "leaveTypeId": query.type,
+            "leaveType": type.name,
+            "leaveSettingId": setting.id,
+            "beginTime": query.start,
+            "endTime": query.end,
             "leaveLocation": jsonQuote(location),
-            "isOutSchool": isOut ? "1" : "0",
-            "emergencyContact": contact,
-            "reason": reason,
-            "destinationProvince": province,
-            "destinationCity": city,
-            "destinationStreet": street,
-            "destinationLocation": [province, city, street].filter { !$0.isEmpty }.joined(),
-            "outSchoolType": s.outSchoolType,
+            "isOutSchool": query.isOut ? "1" : "0",
+            "emergencyContact": contact.trimmingCharacters(in: .whitespacesAndNewlines),
+            "reason": reason.trimmingCharacters(in: .whitespacesAndNewlines),
+            "destinationProvince": query.province,
+            "destinationCity": query.city,
+            "destinationStreet": query.street,
+            "destinationLocation": [query.province, query.city, query.street].joined(),
+            "outSchoolType": setting.outSchoolType,
         ]
-        if let teacher {
+        if let teacher = setting.teachers.first {
             body["approveName"] = teacher.name
             body["approveUserId"] = teacher.userId
             body["approveUserType"] = teacher.userType
         }
-        vm.applyLeave(submit: save, body: body)
+        submitted = true
+        vm.applyLeave(submit: mode, body: body)
     }
 }
-
-private struct PickerTag: Identifiable {
-    let rawValue: Int
-    var id: Int { rawValue }
-}
-
-private struct TypeRow: View {
-    let t: LeaveType
-    let selected: Bool
-    let onClick: () -> Void
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        Button(action: onClick) {
-            HStack {
-                Text(t.name)
-                    .font(.system(size: 14))
-                    .foregroundStyle(selected ? pal.accent : pal.ink)
-                Spacer()
-                if selected { Text("已选").font(.system(size: 12)).foregroundStyle(pal.accent) }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(selected ? pal.accentSoft : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: Shape.s))
-        }
-        .pressable()
-    }
-}
-
-private struct Field: View {
-    let title: String
-    @Binding var text: String
-    var minHeight: CGFloat = 48
-    @Environment(\.pal) private var pal
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.system(size: 12)).foregroundStyle(pal.inkSub)
-            if minHeight > 48 {
-                TextEditor(text: $text)
-                    .font(.system(size: 15))
-                    .foregroundStyle(pal.ink)
-                    .scrollContentBackground(.hidden)
-                    .frame(height: minHeight)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(pal.fieldBg)
-                    .overlay(RoundedRectangle(cornerRadius: Shape.s).stroke(pal.divider, lineWidth: 1))
-            } else {
-                TextField("", text: $text)
-                    .font(.system(size: 15))
-                    .foregroundStyle(pal.ink)
-                    .padding(.horizontal, 12)
-                    .frame(height: 48)
-                    .background(pal.fieldBg)
-                    .overlay(RoundedRectangle(cornerRadius: Shape.s).stroke(pal.divider, lineWidth: 1))
-            }
-        }
-    }
-}
-
-// MARK: - 延期
 
 private struct LeaveDelayView: View {
     @ObservedObject var vm: AppViewModel
     let id: String
     @Environment(\.pal) private var pal
     @Environment(\.dismiss) private var dismiss
-
-    @State private var newEnd: Date? = nil
+    @State private var newEnd: Date?
     @State private var reason = ""
-    @State private var picking = false
     @State private var location = ""
-
-    private var lv: LeaveDetail? { vm.leaveDetail.value }
+    @State private var submitted = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let lv {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        SectionCard {
-                            CardTitle(text: "原请假")
-                            Spacer().frame(height: 6)
-                            Row2(label: "类型", value: lv.leaveType)
-                            Row2(label: "开始", value: lv.beginTime)
-                            Row2(label: "原结束", value: lv.endTime)
-                            Row2(label: "事由", value: lv.reason.isEmpty ? "-" : lv.reason)
-                        }
-                        SectionCard {
-                            CardTitle(text: "延期到")
-                            Spacer().frame(height: 8)
-                            Row2(label: "新结束",
-                                 value: newEnd.map { dtShow.string(from: $0) } ?? "点这里选择") {
-                                picking = true
-                            }
-                            Spacer().frame(height: 8)
-                            Field(title: "延期事由", text: $reason, minHeight: 84)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 20)
-                }
-                .frame(maxHeight: .infinity)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    switch vm.action {
-                    case .err(let m): Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                    case .loading: Text("提交中…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
-                    default: EmptyView()
-                    }
-                    let s = vm.leaveSetting.value
-                    PrimaryButton("提交延期", enabled: newEnd != nil && !reason.isEmpty && s != nil) {
-                        guard let e = newEnd else { return }
-                        let teacher = s?.teachers.first
-                        var body: [String: Any] = [
-                            "id": "",
-                            "leavesId": id,
-                            "leaveTypeId": lv.leaveTypeId,
-                            "leaveType": lv.leaveType,
-                            "leaveSettingId": s?.id ?? "",
-                            "beginTime": lv.beginTime + ":00",
-                            "endTime": dtFull.string(from: e),
-                            "leaveLocation": jsonQuote(location),
-                            "isOutSchool": "\(lv.isOutSchool)",
-                            "outSchoolType": s?.outSchoolType ?? 0,
-                            "reason": reason,
-                            "emergencyContact": lv.emergencyContact,
-                        ]
-                        if let teacher {
-                            body["approveName"] = teacher.name
-                            body["approveUserId"] = teacher.userId
-                            body["approveUserType"] = teacher.userType
-                        }
-                        vm.applyDelay(submit: 1, body: body)
-                    }
-                }
-                .padding(16)
-            } else {
-                Loading()
+        Group {
+            switch vm.leaveDetail {
+            case .ok(let leave) where leave.id == id: editor(for: leave)
+            case .err(let message): ErrorBox(message: message) { vm.loadLeaveDetail(id: id) }
+            default: Loading(text: "正在读取原请假…")
             }
         }
-        .background(pal.bg.ignoresSafeArea())
         .navigationTitle("申请延期")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             vm.loadLeaveDetail(id: id)
-            Task { @MainActor in
-                if let f = try? await Geo.fix() { location = f.address }
-            }
+            if !vm.action.isLoading { vm.clearAction() }
         }
-        .onChange(of: newEnd) { _, e in
-            guard let d = lv, let e else { return }
-            vm.loadLeaveSetting(typeId: d.leaveTypeId,
-                                start: d.beginTime + ":00",
-                                end: dtFull.string(from: e),
-                                isOut: d.isOutSchool)
-        }
-        .onChange(of: lv?.id) { _, _ in
-            guard let d = lv, let e = newEnd else { return }
-            vm.loadLeaveSetting(typeId: d.leaveTypeId,
-                                start: d.beginTime + ":00",
-                                end: dtFull.string(from: e),
-                                isOut: d.isOutSchool)
-        }
-        .onChange(of: actionKey(vm.action)) { _, k in
-            if k.hasPrefix("ok:") {
+        .onChange(of: actionKey(vm.action)) { _, key in
+            if submitted && key.hasPrefix("ok:") {
                 vm.clearAction()
                 vm.loadLeaves()
                 dismiss()
             }
         }
-        .sheet(isPresented: $picking) {
-            let initDate = newEnd
-                ?? parseLeaveDate(lv?.endTime ?? "")
-                ?? Date().addingTimeInterval(86400)
-            DatePickSheet(initial: initDate) { d in
-                newEnd = withDay(d, keep: initDate)
+    }
+
+    private func editor(for leave: LeaveDetail) -> some View {
+        let previousEnd = parseLeaveDate(leave.endTime)
+        let selected = newEnd ?? (previousEnd ?? .now).addingTimeInterval(3600)
+        let query = settings(for: leave, selected: selected, previousEnd: previousEnd)
+        return LeaveSettingsView(vm: vm, query: query) { phase in
+            let setting = phase.value
+            Form {
+                Section("原请假") {
+                    LabeledContent("类型", value: leave.leaveType)
+                    LabeledContent("开始", value: leave.beginTime)
+                    LabeledContent("原结束", value: leave.endTime)
+                    if !leave.reason.isEmpty { LabeledContent("事由", value: leave.reason) }
+                }
+                Section("延期") {
+                    DatePicker("新结束时间", selection: Binding(get: { selected }, set: { newEnd = $0 }))
+                    if query == nil {
+                        Text("新结束时间须晚于原结束时间").font(.footnote).foregroundStyle(pal.bad)
+                    }
+                    TextField("延期事由", text: $reason, axis: .vertical).lineLimit(3...6)
+                    LeaveLocationRow(location: $location)
+                }
+                LeaveApprovalSection(vm: vm, setting: phase)
+                if let error = vm.action.error, submitted {
+                    Text(error).font(.footnote).foregroundStyle(pal.bad)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                let ready = setting != nil
+                    && !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !vm.action.isLoading
+                PrimaryButton(vm.action.isLoading ? "正在提交…" : "提交延期", enabled: ready) {
+                    if let query, let setting { submit(query, leave: leave, setting: setting) }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.bar)
             }
         }
     }
-}
 
-private func parseLeaveDate(_ s: String) -> Date? {
-    let f = DateFormatter()
-    f.dateFormat = "yyyy-MM-dd HH:mm"
-    return f.date(from: s)
+    private func settings(for leave: LeaveDetail, selected: Date, previousEnd: Date?) -> LeaveSettingsQuery? {
+        guard let previousEnd, let begin = parseLeaveDate(leave.beginTime), selected > previousEnd else { return nil }
+        return LeaveSettingsQuery(type: leave.leaveTypeId, start: dtFull.string(from: begin),
+                                  end: dtFull.string(from: selected), isOut: leave.isOutSchool == 1)
+    }
+
+    private func submit(_ query: LeaveSettingsQuery, leave: LeaveDetail, setting: LeaveSetting) {
+        var body: [String: Any] = [
+            "id": "",
+            "leavesId": id,
+            "leaveTypeId": query.type,
+            "leaveType": leave.leaveType,
+            "leaveSettingId": setting.id,
+            "beginTime": query.start,
+            "endTime": query.end,
+            "leaveLocation": jsonQuote(location),
+            "isOutSchool": String(leave.isOutSchool),
+            "outSchoolType": setting.outSchoolType,
+            "reason": reason.trimmingCharacters(in: .whitespacesAndNewlines),
+            "emergencyContact": leave.emergencyContact,
+        ]
+        if let teacher = setting.teachers.first {
+            body["approveName"] = teacher.name
+            body["approveUserId"] = teacher.userId
+            body["approveUserType"] = teacher.userType
+        }
+        submitted = true
+        vm.applyDelay(submit: 1, body: body)
+    }
 }
