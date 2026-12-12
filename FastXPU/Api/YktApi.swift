@@ -357,7 +357,7 @@ final class YktApi {
         } else {
             yuan = rawAmt
         }
-        return Trade(summary: name, merchantName: name, date: date,
+        return Trade(summary: o.str("tradename").isEmpty ? name : o.str("tradename"), merchantName: name, date: date,
                      amt: yuan, journo: "\(date)|\(name)|\(rawAmt)")
     }
 
@@ -385,14 +385,21 @@ final class YktApi {
         return months.map { (label: $0.0, from: $0.1, to: $0.2) }
     }
 
-    /// 付款/充值轮询用：只取当天第一页
+    /// 与账单页共用日期、金额单位和分页规则。只读第一页。
     func latestTrades() async throws -> [Trade] {
-        let d = CampusDate.key(.now)
-        let o = try await post("/user/systemMTradeListByPage", payload: [
-            "pageSize": "30", "tradeType": "11",
-            "fromDate": d, "toDate": d, "pageNo": "1",
+        let day = CampusDate.key(.now)
+        if let bill = try? await billPage(day, day, maxPages: 1), !bill.rows.isEmpty {
+            return bill.rows
+        }
+        try Task.checkCancellation()
+        return try await flowPage(day, day, maxPages: 1).rows
+    }
+
+    func latestRecharges(since date: Date) async throws -> [Trade] {
+        let rows = try await postArray("/user/tradeList", payload: [
+            "fromDate": CampusDate.key(date), "toDate": CampusDate.key(.now), "tradeType": "2",
         ])
-        return o.arr("list").map { YktApi.parseTrade($0) }
+        return rows.map(Self.parseTrade)
     }
 
     private static func parseTrade(_ o: JO) -> Trade {

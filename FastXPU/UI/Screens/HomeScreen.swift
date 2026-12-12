@@ -1,15 +1,21 @@
 import SwiftUI
 
-/// 主页：功能入口 → 今天的课表 → 未考考试 → 未完成待办。
-/// 走系统 NavigationStack：系统返回按钮、左缘侧滑返回、转场动画都由系统提供。
+private enum CampusTab: Int, CaseIterable {
+    case home, timetable, pay, spending
+    var title: String { ["首页","课表","付款码","消费"][rawValue] }
+    var symbol: String { ["house.fill","calendar","qrcode","chart.bar.fill"][rawValue] }
+}
+
 struct HomeScreen: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
+    @State private var tab = CampusTab.home
+    @State private var spendingPath = NavigationPath()
     @State private var path = NavigationPath()
     @ObservedObject private var stage = StageBus.shared
 
     enum Sub: String, Identifiable, Hashable {
-        case pay, bath, academic, timetable, grades, exams, wz, dorm, net, sign, leave, log, yearly, recharge, profile
+        case bath, academic, timetable, grades, exams, wz, dorm, net, sign, leave, log, yearly, pay, profile
         var id: String { rawValue }
     }
 
@@ -22,6 +28,7 @@ struct HomeScreen: View {
     }
 
     fileprivate static let entries: [Entry] = [
+        Entry(sub: .sign, label: "签到", hint: "定位 · 签到记录", icon: "location.fill"),
         Entry(sub: .bath, label: "浴室", hint: "用水码 · 用水统计", icon: "shower"),
         Entry(sub: .academic, label: "教务", hint: "课表 · 成绩 · 考试", icon: "graduationcap"),
         Entry(sub: .wz, label: "学工", hint: "签到 · 请假", icon: "list.bullet.clipboard"),
@@ -30,32 +37,86 @@ struct HomeScreen: View {
     ]
 
     var body: some View {
+        TabView(selection: $tab) {
+            ForEach(CampusTab.allCases, id: \.self) { item in
+                destination(item)
+                    .tabItem { Label(item.title, systemImage: item.symbol) }
+                    .tag(item)
+            }
+        }
+    }
+
+    private var payment: some View {
+        PayScreen(vm: vm, onSpending: {
+            spendingPath = NavigationPath()
+            tab = .spending
+        })
+    }
+
+    @ViewBuilder private func destination(_ item: CampusTab) -> some View {
+        switch item {
+        case .home: dashboard
+        case .timetable: NavigationStack { TimetableView(vm: vm) }
+        case .pay: NavigationStack { payment }
+        case .spending: NavigationStack(path: $spendingPath) { TradeStatsScreen(vm: vm) }
+        }
+    }
+
+    // 标题使用整行剩余宽度，避免被工具栏按单个图标的宽度裁切。
+    private var dashboardHeader: some View {
+        HStack(spacing: 10) {
+            Text("FastXPU")
+                .font(.title.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+            if #available(iOS 26, *) {
+                headerActions.glassEffect(.regular, in: Capsule())
+            } else {
+                headerActions.background(.regularMaterial, in: Capsule())
+            }
+        }
+        .frame(maxWidth: 680)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(pal.bg)
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: 6) {
+            NavigationLink(value: Sub.profile) {
+                Label("设置", systemImage: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            NavigationLink(value: Sub.pay) {
+                Label("付款码", systemImage: "qrcode").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+        }
+        .labelStyle(.iconOnly)
+        .font(.title3.weight(.semibold))
+        .foregroundStyle(pal.accent)
+        .padding(.horizontal, 6)
+        .fixedSize()
+        .pressable()
+    }
+
+    private var dashboard: some View {
         NavigationStack(path: $path) {
             ScrollView {
-                VStack(spacing: 12) {
-                    paymentLink
-                    FunctionList()
+                VStack(alignment: .leading, spacing: 16) {
                     TodayTimetable(vm: vm)
-                    ExamTodoCard(vm: vm)
+                    Text("校园服务").font(.title3.bold()).padding(.leading, 4)
+                    FunctionList()
                     TodoCard(vm: vm)
+                    ExamTodoCard(vm: vm)
                     if vm.preloading { PreloadBar(vm: vm, stage: stage.text) }
                 }
                 .screenContent()
             }
             .background(pal.bg.ignoresSafeArea())
-            .navigationTitle("Fast XPU")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: Sub.log) {
-                        Label("日志", systemImage: "doc.text.magnifyingglass")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink(value: Sub.profile) {
-                        Label("我的", systemImage: "person.crop.circle")
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top, spacing: 0) { dashboardHeader }
+            .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Sub.self) { subView($0) }
             .navigationDestination(for: SignRoute.self) { SignDetailView(vm: vm, route: $0) }
             .task {
@@ -68,39 +129,9 @@ struct HomeScreen: View {
         }
     }
 
-    private var paymentLink: some View {
-        NavigationLink(value: Sub.pay) {
-            HStack(spacing: 14) {
-                Image(systemName: "qrcode")
-                    .font(.title2.weight(.semibold))
-                    .frame(width: 50, height: 50)
-                    .background(pal.onAccent.opacity(0.15), in: RoundedRectangle(cornerRadius: Shape.m))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("付款码").font(.title3.weight(.semibold))
-                    Text("余额与充值 · 消费统计").font(.footnote)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .accessibilityHidden(true)
-            }
-            .foregroundStyle(pal.onAccent)
-            .padding(16)
-            .background(pal.accent, in: RoundedRectangle(cornerRadius: Shape.l))
-            .accessibilityElement(children: .combine)
-        }
-        .buttonStyle(PressableStyle())
-    }
-
     @ViewBuilder
     private func subView(_ s: Sub) -> some View {
         switch s {
-        case .pay:
-            PayScreen(vm: vm) {
-                vm.openOfficialRecharge()
-                path.append(Sub.recharge)
-            }
         case .bath:
             BathScreen(vm: vm)
         case .academic:
@@ -127,15 +158,8 @@ struct HomeScreen: View {
             LogScreen()
         case .profile:
             ProfileScreen(vm: vm)
-        case .recharge:
-            switch vm.official {
-            case .ok(let o):
-                OfficialWebView(page: o) { vm.clearOfficial() }
-            case .idle, .loading:
-                Loading(text: "正在准备官方充值页…")
-            case .err(let m):
-                ErrorBox(message: m) { vm.openOfficialRecharge() }
-            }
+        case .pay:
+            payment
         case .yearly:
             switch vm.yearly {
             case .ok(let url):
@@ -174,45 +198,21 @@ private struct PreloadBar: View {
 }
 
 private struct FunctionList: View {
-    @Environment(\.pal) private var pal
-
+    @Environment(\.dynamicTypeSize) private var size
     var body: some View {
-        SectionCard(padding: 0) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: size.isAccessibilitySize ? 240 : 144), spacing: 12)], spacing: 12) {
             ForEach(HomeScreen.entries) { entry in
-                if entry.id != HomeScreen.entries.first?.id {
-                    Divider().padding(.leading, 48)
-                }
                 NavigationLink(value: entry.sub) {
-                    HStack(spacing: 12) {
-                        Image(systemName: entry.icon)
-                            .foregroundStyle(pal.accent)
-                            .frame(width: 22)
-                            .accessibilityHidden(true)
-                        ViewThatFits(in: .horizontal) {
-                            HStack {
-                                Text(entry.label).fixedSize()
-                                Spacer(minLength: 8)
-                                Text(entry.hint).fixedSize().font(.footnote).foregroundStyle(.secondary)
-                            }
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(entry.label)
-                                Text(entry.hint).font(.footnote).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    SectionCard(padding: 15) {
+                        HStack {
+                            ServiceIcon(symbol: entry.icon)
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
                         }
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                    .accessibilityElement(children: .combine)
-                }
-                .pressable()
+                        Text(entry.label).font(.headline).padding(.top, 10)
+                        Text(entry.hint).font(.caption).foregroundStyle(.secondary).padding(.top, 3).lineLimit(2, reservesSpace: true)
+                    }.foregroundStyle(.primary).contentShape(Rectangle())
+                }.pressable()
             }
         }
     }
@@ -231,7 +231,8 @@ private struct TodayTimetable: View {
                     .filter { $0.weekday == CampusDate.weekdayIndex(.now) }
                     .sorted { $0.startUnit < $1.startUnit }
                 HStack {
-                    Text("今日课表").font(.headline).foregroundStyle(pal.ink)
+                    ServiceIcon(symbol: "calendar")
+                    Text("今日课表").font(.title3.bold()).foregroundStyle(pal.ink)
                     Spacer()
                     Text("\(pw.weekName) · \(CampusDate.short(.now))")
                         .font(.footnote).foregroundStyle(pal.inkFaint)
@@ -240,7 +241,7 @@ private struct TodayTimetable: View {
                 }
                 Spacer().frame(height: 8)
                 if todays.isEmpty {
-                    Text("今天没课").font(.subheadline).foregroundStyle(pal.inkSub)
+                    Text("今天没有课程，查看本周安排").font(.subheadline).foregroundStyle(pal.accent)
                 } else {
                     ForEach(Array(todays.enumerated()), id: \.offset) { i, c in
                         if i > 0 {
@@ -270,7 +271,7 @@ private struct TodayTimetable: View {
             if case .ok = vm.timetable {
                 // 课表已加载：整块可点，进课表详情
                 NavigationLink(value: HomeScreen.Sub.timetable) {
-                    SectionCard { content }
+                    SectionCard { content }.foregroundStyle(pal.ink)
                 }
                 .pressable()
             } else {
@@ -298,7 +299,7 @@ private struct ExamTodoCard: View {
             SectionCard {
                 NavigationLink(value: HomeScreen.Sub.exams) {
                     HStack {
-                        Text("未考考试").font(.headline).foregroundStyle(.primary)
+                        Text("待考科目").font(.headline).foregroundStyle(.primary)
                         Spacer()
                         Text("\(pending.count) 场").font(.footnote).foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
@@ -410,9 +411,10 @@ struct CourseRow: View {
                     Text(time).font(.footnote).foregroundStyle(pal.inkFaint)
                 }
             }
-            .frame(width: 56, alignment: .leading)
+            .frame(width: 62, alignment: .leading)
+            Capsule().fill(pal.accent).frame(width: 3, height: 36)
             VStack(alignment: .leading, spacing: 2) {
-                Text(c.name).font(.subheadline).foregroundStyle(pal.ink)
+                Text(c.name).font(.headline).foregroundStyle(pal.ink)
                 Text([c.place, c.teacher].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.footnote).foregroundStyle(pal.inkSub)
             }

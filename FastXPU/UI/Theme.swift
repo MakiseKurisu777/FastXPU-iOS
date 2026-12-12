@@ -19,8 +19,8 @@ struct Palette {
 
     static func light() -> Palette {
         Palette(
-            accent: Color(0xFF0057AD), onAccent: .white,
-            accentSoft: Color(0xFFEAF3FD),
+            accent: Color(0xFF205CE5), onAccent: .white,
+            accentSoft: Color(0xFFEAF0FF),
             ink: Color(uiColor: .label), inkSub: Color(uiColor: .secondaryLabel), inkFaint: Color(0xFF67676D),
             surface: Color(uiColor: .secondarySystemGroupedBackground), bg: Color(uiColor: .systemGroupedBackground),
             fieldBg: Color(uiColor: .secondarySystemFill), divider: Color(uiColor: .separator),
@@ -30,8 +30,8 @@ struct Palette {
 
     static func dark() -> Palette {
         Palette(
-            accent: Color(0xFF74B7FF), onAccent: Color(0xFF08203D),
-            accentSoft: Color(0xFF172D44),
+            accent: Color(0xFF91B5FF), onAccent: Color(0xFF08203D),
+            accentSoft: Color(0xFF192B50),
             ink: Color(uiColor: .label), inkSub: Color(uiColor: .secondaryLabel), inkFaint: Color(0xFFA5A5AD),
             surface: Color(uiColor: .secondarySystemGroupedBackground), bg: Color(uiColor: .systemGroupedBackground),
             fieldBg: Color(uiColor: .secondarySystemFill), divider: Color(uiColor: .separator),
@@ -62,15 +62,15 @@ extension Color {
 }
 
 enum Shape {
-    static let s: CGFloat = 8
-    static let m: CGFloat = 14
-    static let l: CGFloat = 20
+    static let s: CGFloat = 11
+    static let m: CGFloat = 16
+    static let l: CGFloat = 24
 }
 
 extension View {
     func screenContent(maxWidth: CGFloat = 680) -> some View {
         frame(maxWidth: maxWidth)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 18)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .top)
     }
@@ -86,5 +86,8 @@ struct XpuTheme<Content: View>: View {
     var body: some View {
         let palette = scheme == .dark ? Palette.dark() : Palette.light()
         content().environment(\.pal, palette).tint(palette.accent)
+            .environment(\.defaultMinListRowHeight, 50)
+            .listSectionSpacing(16)
+            .buttonBorderShape(.capsule)
     }
 }

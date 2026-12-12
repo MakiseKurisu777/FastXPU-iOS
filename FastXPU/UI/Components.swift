@@ -2,18 +2,18 @@ import SwiftUI
 
 // MARK: - 按压反馈（官方 ButtonStyle + sensoryFeedback）
 
-/// 统一按压反馈：按下缩到 0.97 并变淡，抬起回弹；同时出官方触感
+/// 统一按压反馈：按下缩到 0.975 并变淡，抬起回弹；同时出官方触感
 struct PressableStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var scale: CGFloat = 0.97
+    var scale: CGFloat = 0.975
     var feedback: SensoryFeedback = .impact(weight: .light, intensity: 0.6)
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
-            .opacity(configuration.isPressed ? 0.82 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: configuration.isPressed)
-            .sensoryFeedback(feedback, trigger: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.74 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+            .sensoryFeedback(feedback, trigger: configuration.isPressed) { _, pressed in pressed }
     }
 }
 
@@ -98,24 +98,26 @@ struct ToastLayer: View {
     @Environment(\.pal) private var pal
 
     var body: some View {
-        if let it = center.item {
+        Group {
+          if let it = center.item {
             HStack(spacing: 8) {
                 Image(systemName: it.kind == .ok ? "checkmark.circle.fill"
                       : it.kind == .bad ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                Text(it.text).font(.system(size: 14, weight: .medium))
+                Text(it.text).font(.subheadline.weight(.medium))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(pal.onAccent)
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .background(it.kind == .bad ? pal.bad : it.kind == .ok ? pal.ok : pal.ink)
             .clipShape(Capsule())
             .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
-            .padding(.bottom, 24)
+            .padding(.bottom, 88)
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .allowsHitTesting(false)
-            .sensoryFeedback(.success, trigger: center.item) { _, new in new?.kind == .ok }
-            .sensoryFeedback(.error, trigger: center.item) { _, new in new?.kind == .bad }
+          }
         }
+        .sensoryFeedback(.success, trigger: center.item) { _, new in new?.kind == .ok }
+        .sensoryFeedback(.error, trigger: center.item) { _, new in new?.kind == .bad }
     }
 }
 
@@ -131,14 +133,14 @@ extension View {
 /// 分组页面中的内容容器。
 struct SectionCard<Content: View>: View {
     @Environment(\.pal) private var pal
-    var padding: CGFloat = 14
+    var padding: CGFloat = 18
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content() }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(padding)
-            .background(pal.surface, in: RoundedRectangle(cornerRadius: Shape.m))
+            .background(pal.surface, in: RoundedRectangle(cornerRadius: Shape.l, style: .continuous))
     }
 }
 
@@ -225,10 +227,11 @@ struct PrimaryButton: View {
                 .font(.body.weight(.semibold))
                 .foregroundStyle(pal.onAccent)
                 .frame(maxWidth: .infinity)
+                .frame(minHeight: 50)
+                .background(pal.accent, in: Capsule())
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .disabled(!enabled)
+        .pressable()
+        .disabled(!enabled).opacity(enabled ? 1 : 0.45)
     }
 }
 
@@ -250,10 +253,12 @@ struct GhostButton: View {
             Text(text)
                 .font(.body.weight(.medium))
                 .frame(maxWidth: .infinity)
+                .frame(minHeight: 48)
+                .foregroundStyle(pal.accent)
+                .background(pal.accentSoft, in: Capsule())
         }
-        .buttonStyle(.bordered)
-        .controlSize(.large)
-        .disabled(!enabled)
+        .pressable()
+        .disabled(!enabled).opacity(enabled ? 1 : 0.45)
     }
 }
 
@@ -366,5 +371,46 @@ struct UiStateView<T, Content: View>: View {
         case .ok(let v):
             content(v)
         }
+    }
+}
+
+struct ServiceIcon: View {
+    let symbol: String
+    @Environment(\.pal) private var pal
+    var body: some View {
+        Image(systemName: symbol).font(.title3.weight(.semibold))
+            .foregroundStyle(pal.accent).frame(width: 42, height: 42)
+            .background(pal.accentSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+extension View {
+    func campusList() -> some View {
+        listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+    }
+}
+
+struct RefreshNow: View {
+    let action: () async -> Void
+    @State private var busy = false
+
+    var body: some View {
+        Button {
+            guard !busy else { return }
+            busy = true
+            Task {
+                defer { busy = false }
+                await action()
+            }
+        } label: {
+            if busy { ProgressView().controlSize(.small) }
+            else { Image(systemName: "arrow.clockwise") }
+        }
+        .disabled(busy)
+        .accessibilityLabel(busy ? "正在刷新" : "立即刷新")
     }
 }

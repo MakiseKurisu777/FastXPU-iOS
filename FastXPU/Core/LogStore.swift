@@ -153,7 +153,7 @@ enum LogStore {
     }
 
     private static func rotateLocked(_ cur: URL) {
-        try? handle?.closeFile()
+        handle?.closeFile()
         let nf = (dir ?? cur.deletingLastPathComponent())
             .appendingPathComponent("xpu-\(stamp(Date())).log")
         file = nf
@@ -242,7 +242,7 @@ enum LogStore {
         for f in files() where f != cur { try? FileManager.default.removeItem(at: f) }
         guard let cur else { return }
         lock.lock()
-        try? handle?.closeFile()
+        handle?.closeFile()
         try? Data().write(to: cur)
         handle = try? FileHandle(forWritingTo: cur)
         written = 0
@@ -261,7 +261,7 @@ enum LogStore {
 
     /// 会话结束：追加尾行并记下结束时刻
     static func endSession(_ reason: String) {
-        guard let f = file, let d = dir else { return }
+        guard file != nil, let d = dir else { return }
         let end = full(Date())
         append("# session end=\(end) (\(reason))")
         try? end.write(to: d.appendingPathComponent(endMark), atomically: true, encoding: .utf8)
@@ -286,7 +286,7 @@ enum LogStore {
         let body = "time=\(ts(Date()))\n\(String(text.prefix(4000)))\n"
         try? body.write(to: f, atomically: true, encoding: .utf8)
         if let cur = file, let h = try? FileHandle(forWritingTo: cur) {
-            try? h.seekToEnd()
+            _ = try? h.seekToEnd()
             try? h.write(contentsOf: Data("# session end=\(full(Date())) (崩溃)\n".utf8))
             try? h.close()
         }

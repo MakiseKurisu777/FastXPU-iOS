@@ -24,21 +24,35 @@ struct RootView: View {
     @Environment(\.pal) private var pal
     @Environment(\.scenePhase) private var scenePhase
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var checking = true
+    private var signedIn: Bool { if case .loggedIn = vm.auth { return true }; return false }
+
     var body: some View {
         ZStack {
-            pal.surface.ignoresSafeArea()
-            switch vm.auth {
-            case .loggedIn:
+            pal.bg.ignoresSafeArea()
+            if signedIn {
                 HomeScreen(vm: vm)
-            default:
-                LoginScreen(vm: vm)
-            }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
+            } else if checking || vm.automaticLogin {
+                VStack(spacing: 16) {
+                    ServiceIcon(symbol: "graduationcap.fill")
+                    Text("FastXPU").font(.largeTitle.bold())
+                    ProgressView("正在自动登录…").foregroundStyle(.secondary)
+                }.transition(.opacity)
+            } else { LoginScreen(vm: vm).transition(.opacity) }
         }
-        .onAppear { vm.autoLoginIfNeeded() }
+        .animation(.easeOut(duration: 0.24), value: signedIn)
+        .onAppear {
+            vm.autoLoginIfNeeded()
+            checking = false
+        }
         .onChange(of: scenePhase) { _, p in
             switch p {
             case .background: vm.markBackground()
-            case .active: Task { await vm.onForeground() }
+            case .active:
+                vm.resumeRechargeIfNeeded()
+                Task { await vm.onForeground() }
             default: break
             }
         }

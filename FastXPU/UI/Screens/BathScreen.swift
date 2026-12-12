@@ -7,7 +7,7 @@ struct BathScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
+            VStack(spacing: 16) {
                 codeCard
                 BathWeekCard(phase: vm.bathRecords, asOf: vm.bathRecordsAsOf, retry: vm.loadBathRecords)
                 historyCard
@@ -16,6 +16,14 @@ struct BathScreen: View {
         }
         .background(pal.bg.ignoresSafeArea())
         .navigationTitle("浴室")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                RefreshNow {
+                    vm.loadWaterCode(force: true)
+                    await vm.refreshBathRecords(manual: true)
+                }
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
             vm.loadWaterCode(force: true)
@@ -35,7 +43,7 @@ struct BathScreen: View {
     private var codeCard: some View {
         SectionCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                CardTitle(text: "洗澡用水码")
+                HStack { ServiceIcon(symbol: "shower.fill"); CardTitle(text: "洗浴用水码") }
                 switch vm.waterCode {
                 case .ok(let code):
                     HStack(spacing: 4) {

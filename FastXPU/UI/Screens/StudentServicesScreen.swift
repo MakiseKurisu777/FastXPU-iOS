@@ -101,7 +101,7 @@ struct StudentSurveyScreen: View {
                         NavigationLink {
                             StudentWebScreen(vm: vm, title: service.name, path: service.path)
                         } label: {
-                            Label(service.name, systemImage: "list.bullet.rectangle")
+                            HStack { ServiceIcon(symbol: "list.bullet.rectangle"); Text(service.name).font(.headline) }
                         }
                     }
                 }
@@ -114,7 +114,7 @@ struct StudentSurveyScreen: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("学工问卷")
         .searchable(text: $search, prompt: "搜索问卷服务")
         .refreshable { await load() }
@@ -164,7 +164,7 @@ struct InOutScreen: View {
                     }
                 } header: {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(batch.name).font(.subheadline.weight(.semibold))
+                        Label(batch.name, systemImage: "calendar").font(.headline)
                         Spacer(minLength: 8)
                         Text(status(batch.state))
                             .font(.caption.weight(.medium))
@@ -186,7 +186,7 @@ struct InOutScreen: View {
                 } label: {
                     if loading { ProgressView() } else { Text("加载更多批次") }
                 }
-                .disabled(loading)
+                .pressable().disabled(loading)
             }
             Section {
                 NavigationLink {
@@ -196,7 +196,7 @@ struct InOutScreen: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("离返校")
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         .refreshable { await load(replacing: true) }

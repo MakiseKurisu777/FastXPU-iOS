@@ -70,6 +70,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = F000000000000000000000A /* Build configuration list for PBXNativeTarget "FastXPU" */;
 			buildPhases = (
+				15ACAF000000000000000015 /* Validate Release configuration */,
 				F000000000000000000000B /* Sources */,
 				F0000000000000000000003 /* Frameworks */,
 				F000000000000000000000C /* Resources */,
@@ -129,6 +130,24 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		15ACAF000000000000000015 /* Validate Release configuration */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = (
+				"$(SRCROOT)/Scripts/check-release-config.sh",
+				"$(SRCROOT)/FastXPU/Core/Secrets.swift",
+			);
+			name = "Validate Release configuration";
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "if [ \"$CONFIGURATION\" = Release ]; then\n	/bin/sh \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_INPUT_FILE_1\"\nfi";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		F000000000000000000000B /* Sources */ = {

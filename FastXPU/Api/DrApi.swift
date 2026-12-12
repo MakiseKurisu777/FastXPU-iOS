@@ -136,7 +136,6 @@ final class DrApi {
         guard let i = html.range(of: "window.user") else {
             throw XpuError("dashboard 里没有 window.user（页面 \(html.count) 字节，开头 \(String(html.prefix(120)))）")
         }
-        let iIdx = html.distance(from: html.startIndex, to: i.lowerBound)
         guard let jRange = html.range(of: "})(", range: i.lowerBound..<html.endIndex) else {
             throw XpuError("window.user 后面没有 })(（页面 \(html.count) 字节）")
         }

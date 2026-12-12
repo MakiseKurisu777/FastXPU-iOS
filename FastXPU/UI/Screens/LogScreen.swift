@@ -44,8 +44,9 @@ struct LogScreen: View {
                     Text("全部").tag(false)
                     Text("仅错误").tag(true)
                 }
-                .pickerStyle(.segmented)
-                Text(statusText).font(.footnote).foregroundStyle(.secondary)
+                .pickerStyle(.segmented).sensoryFeedback(.selection, trigger: onlyErr)
+                Label(statusText, systemImage: "doc.text.magnifyingglass").font(.footnote).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
             }
             .screenContent()
 

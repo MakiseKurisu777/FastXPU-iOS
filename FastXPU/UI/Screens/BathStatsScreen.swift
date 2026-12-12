@@ -8,64 +8,54 @@ struct BathStatsScreen: View {
     @State private var selectedMonth: String?
 
     var body: some View {
-        List {
-            switch vm.bathRecords {
-            case .ok(let months):
-                let records = BathStat.flat(months)
-                Section {
-                    BathWeekCard(phase: vm.bathRecords, asOf: vm.bathRecordsAsOf,
-                                 retry: vm.loadBathRecords)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
-                Section("洗浴概览") {
-                    BathMetrics(records: records, totals: true)
-                        .padding(.vertical, 5)
-                    if !records.isEmpty {
-                        LabeledContent("平均每次花费", value: TradeStat.yuan(BathStat.sum(records) / Double(records.count)) + " 元")
-                        let times = records.compactMap(BathStat.seconds)
-                        if !times.isEmpty {
-                            LabeledContent("平均每次时长", value: BathStat.duration(times.reduce(0, +) / times.count))
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                switch vm.bathRecords {
+                case .ok(let months):
+                    let records = BathStat.flat(months)
+                    BathWeekCard(phase: vm.bathRecords, asOf: vm.bathRecordsAsOf, retry: vm.loadBathRecords)
+                    SectionCard {
+                        VStack(alignment: .leading, spacing: 14) {
+                            CardTitle(text: "洗浴概览")
+                            BathMetrics(records: records, totals: true)
+                            if !records.isEmpty {
+                                Divider()
+                                LabeledContent("平均每次花费", value: "¥" + TradeStat.yuan(BathStat.sum(records) / Double(records.count)))
+                                let times = records.compactMap(BathStat.seconds)
+                                if !times.isEmpty { LabeledContent("平均每次时长", value: BathStat.duration(times.reduce(0, +) / times.count)) }
+                            }
                         }
                     }
-                }
-
-                let points = BathStat.byMonth(months)
-                if !points.isEmpty { monthlyChart(points) }
-
-                if records.isEmpty {
-                    Section("洗浴记录") {
-                        Text("暂无洗浴记录").foregroundStyle(.secondary)
-                    }
-                } else {
+                    let points = BathStat.byMonth(months)
+                    if !points.isEmpty { monthlyChart(points) }
+                    if records.isEmpty { EmptyBox(text: "暂无洗浴记录", icon: "drop") }
                     ForEach(months.filter { !$0.details.isEmpty }, id: \.month) { month in
-                        Section(BathStat.monthLabel(month.month)) {
+                        SectionCard {
+                            CardTitle(text: BathStat.monthLabel(month.month), trailing: "\(month.details.count) 次")
                             ForEach(Array(BathStat.sorted(month.details).enumerated()), id: \.offset) { _, record in
+                                Divider().padding(.vertical, 8)
                                 BathRecordRow(record: record)
                             }
                         }
                     }
+                case .idle, .loading: ProgressView("正在读取洗浴记录…")
+                case .err(let message): ErrorBox(message: message, onRetry: vm.loadBathRecords)
                 }
-            case .idle, .loading:
-                Section { ProgressView("正在读取洗浴记录…") }
-            case .err(let message):
-                Section {
-                    Text(message).font(.footnote).foregroundStyle(.secondary)
-                    Button("重新读取", action: vm.loadBathRecords)
-                }
-            }
+            }.screenContent()
         }
-        .listStyle(.insetGrouped)
+        .background(pal.bg.ignoresSafeArea())
         .navigationTitle("用水统计")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RefreshNow { await vm.refreshBathRecords(manual: true) } } }
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await vm.refreshBathRecords() }
+        .refreshable { await vm.refreshBathRecords(manual: true) }
         .task { if case .idle = vm.bathRecords { await vm.refreshBathRecords() } }
     }
 
     private func monthlyChart(_ points: [BathStat.MonthPoint]) -> some View {
         let ticks = chartTicks(points.map(\.month), limit: typeSize.isAccessibilitySize ? 3 : 4)
         let shown = points.first { $0.month == selectedMonth } ?? points.last
-        return Section("每月花费") {
+        return SectionCard {
+            CardTitle(text: "每月花费")
             VStack(alignment: .leading, spacing: 12) {
                 if let shown {
                     LabeledContent {
@@ -80,11 +70,12 @@ struct BathStatsScreen: View {
                 Chart(points, id: \.month) { point in
                     BarMark(x: .value("月份", point.month), y: .value("花费（元）", point.amount))
                         .foregroundStyle(shown?.month == point.month ? pal.accent : pal.accent.opacity(0.42))
-                        .cornerRadius(3)
+                        .cornerRadius(5)
                         .accessibilityLabel(BathStat.monthLabel(point.month))
                         .accessibilityValue(TradeStat.yuan(point.amount) + " 元")
                 }
-                .chartXSelection(value: $selectedMonth)
+                .chartXSelection(value: Binding<String?>(get: { selectedMonth }, set: { if let key = $0 { selectedMonth = key } }))
+                .sensoryFeedback(.selection, trigger: selectedMonth)
                 .chartXAxis {
                     AxisMarks(values: ticks) { value in
                         if let month = value.as(String.self) {
@@ -179,7 +170,7 @@ private struct BathRecordRow: View {
             Text(TradeStat.yuan(BathStat.amount(record)) + " 元").monospacedDigit()
         } label: {
             VStack(alignment: .leading, spacing: 4) {
-                Text(String(BathStat.timestamp(record).prefix(16))).font(.subheadline.weight(.medium))
+                Label(String(BathStat.timestamp(record).prefix(16)), systemImage: "drop.fill").font(.subheadline.weight(.medium))
                 if let seconds = BathStat.seconds(record) {
                     Text(BathStat.duration(seconds)).font(.footnote).foregroundStyle(.secondary)
                 }

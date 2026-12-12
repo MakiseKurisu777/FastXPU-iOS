@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
+/bin/sh Scripts/check-release-config.sh FastXPU/Core/Secrets.swift
 
 read_set() { grep -E "^$1[[:space:]]*=" BuildSettings.xcconfig | sed -E 's/.*=[[:space:]]*//' | tr -d '\r' | head -1; }
 MARKETING_VERSION="$(read_set MARKETING_VERSION)"

@@ -50,8 +50,10 @@ final class AppViewModel: ObservableObject {
     private let prefs = UserDefaults.standard
 
     @Published var auth: Auth = .out
+    @Published private(set) var automaticLogin = false
     @Published private(set) var account: String = ""
 
+    private var sessionID = UUID()
     private var portalAt: String = ""
 
     @Published private(set) var payCode: Ui<UIImage> = .idle
@@ -135,6 +137,7 @@ final class AppViewModel: ObservableObject {
 
     func login(account: String, password: String, remember: Bool, coldStart: Bool = false) {
         if case .working = auth { return }
+        automaticLogin = coldStart
         auth = .working
         let start = payClock.now
         if coldStart, remember, let cached = CardSessionStore.load(account: account) {
@@ -144,12 +147,14 @@ final class AppViewModel: ObservableObject {
             _ = requestPayCode()
         }
         Task {
+            defer { automaticLogin = false }
             do {
                 let at = try await Portal.login(user: account, pwd: password)
                 portalAt = at
                 if self.account != account {
                     if !self.account.isEmpty { CardSessionStore.remove(account: self.account) }
                     prefs.removeObject(forKey: AppViewModel.waterCodeKey)
+                    TimetableCache.clear()
                     TradeCache.clear()
                     BathCache.clear()
                 }
@@ -160,6 +165,7 @@ final class AppViewModel: ObservableObject {
                 yktApi?.updatePortalSession(at)
                 LogStore.i("门户登录耗时：\(start.duration(to: payClock.now))")
                 auth = .loggedIn
+                if coldStart { ToastCenter.shared.show(.ok, "已自动登录", seconds: 1.3) }
                 restoreTimetableCache()
                 preload()
             } catch {
@@ -173,6 +179,11 @@ final class AppViewModel: ObservableObject {
 
     /// 退出登录。默认把记住的密码一起清掉，否则下次冷启动又会自动登回来。
     func logout(clearPassword: Bool = true) {
+        sessionID = UUID()
+        for task in listRequests.values { task.cancel() }
+        listRequests.removeAll()
+        scheduleRequest?.cancel()
+        scheduleRequest = nil
         if clearPassword { prefs.set("", forKey: "password") }
         if !account.isEmpty { CardSessionStore.remove(account: account) }
         portalAt = ""
@@ -234,13 +245,16 @@ final class AppViewModel: ObservableObject {
                          silent: Bool = false,
                          _ block: @escaping () async throws -> T) {
         // silent：已经有缓存内容时不打回 loading，避免整页闪骨架
+        let session = sessionID
         if !silent { self[keyPath: kp] = .loading }
         Task {
             do {
                 // 45 秒兜底：服务端不响应时转成错误，不再永远转圈
                 let v = try await withTimeout(45) { try await block() }
+                guard self.sessionID == session else { return }
                 self[keyPath: kp] = .ok(v)
             } catch {
+                guard self.sessionID == session else { return }
                 LogStore.e("load failed: \(error.localizedDescription)", error)
                 self[keyPath: kp] = .err(error.localizedDescription)
             }
@@ -264,6 +278,8 @@ final class AppViewModel: ObservableObject {
     func clearAction() { action = .idle }
     func clearPdf() { pdf = .idle }
     func clearOfficial() {
+        guard rechargeOpen else { return }
+        rechargeOpen = false
         official = .idle
         watchRecharge()
     }
@@ -285,6 +301,11 @@ final class AppViewModel: ObservableObject {
 
     /// 打开充值页前的余额（分），回来靠它判断充值是否到账
     private var rechargeBalanceBefore: Int?
+    private var rechargeActivity: CardActivity?
+    private var paymentActivity: CardActivity?
+    private var rechargeWatch: Task<Void, Never>?
+    private var payWatch: Task<Void, Never>?
+    private var rechargeOpen = false
 
     private func portal() -> PortalApi {
         if let v = portalApi { return v }
@@ -496,6 +517,11 @@ final class AppViewModel: ObservableObject {
 
     private func resetPayCode() {
         stopPayWatch()
+        rechargeWatch?.cancel()
+        rechargeWatch = nil
+        rechargeActivity = nil
+        rechargeBalanceBefore = nil
+        rechargeOpen = false
         payRequest?.cancel()
         payExpiry?.cancel()
         payRequest = nil
@@ -562,61 +588,106 @@ final class AppViewModel: ObservableObject {
 
     /// 官方充值页：走一遍全新 SSO，把落地 URL（带 tid + singleAppId=recharge）交给 WebView
     func openOfficialRecharge() {
-        // 记下当前余额，回到 App 后靠余额变化判断充值是否到账
-        if case .ok(let u) = cardUser, let b = Int(u.balance) { rechargeBalanceBefore = b }
+        rechargeWatch?.cancel()
+        rechargeWatch = nil
+        rechargeOpen = true
+        rechargeBalanceBefore = cardUser.value.flatMap { CardActivity.cents($0.balance) }
+        rechargeActivity = CardActivity(.recharge)
         load(\.official) {
             let (url, cookies) = try await self.recharge().officialEntry()
             return OfficialPage(url: url, cookies: cookies, cloudWaterToken: try await self.bath().token())
         }
     }
 
-    /// 充值页关闭后轮询余额：变多就是充值到账，给一次 toast（官方 H5 没有回传通道）
+    /// 余额变化只作辅助信息。仅在服务端有对应新交易时显示成功。
     private func watchRecharge() {
-        guard let before = rechargeBalanceBefore else { return }
-        rechargeBalanceBefore = nil
-        Task {
-            for _ in 0..<5 {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                guard let u = try? await self.ykt().user(), let now = Int(u.balance) else { continue }
-                if now > before {
-                    let add = Double(now - before) / 100
-                    ToastCenter.shared.ok(String(format: "充值成功 +¥%.2f", add))
-                    self.cardUser = .ok(u)
-                    Task { await self.loadTradeStatistics() }
+        guard let activity = rechargeActivity, rechargeWatch == nil, case .loggedIn = auth else { return }
+        let api = ykt()
+        rechargeWatch = Task {
+            defer { if !Task.isCancelled { rechargeWatch = nil } }
+            for delay in [0, 2, 3, 4, 6, 8, 10, 12] {
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard !Task.isCancelled, self.yktApi === api else { return }
+                guard UIApplication.shared.applicationState == .active else { continue }
+                let typed = try? await api.latestRecharges(since: activity.started)
+                guard !Task.isCancelled, self.yktApi === api else { return }
+                var added = rechargeActivity?.consume(typed ?? [], typedRecharge: true) ?? []
+                if added.isEmpty {
+                    let latest = try? await api.latestTrades()
+                    guard !Task.isCancelled, self.yktApi === api else { return }
+                    added = rechargeActivity?.consume(latest ?? []) ?? []
+                }
+                if !added.isEmpty {
+                    rechargeActivity = nil
+                    rechargeBalanceBefore = nil
+                    confirmed(added, recharge: true)
                     return
                 }
+                if delay == 0 || delay == 6 || delay == 12 {
+                    if let card = try? await api.user(), !Task.isCancelled, self.yktApi === api {
+                        cardUser = .ok(card)
+                        if let prior = rechargeBalanceBefore, let amount = CardActivity.cents(card.balance), amount > prior {
+                            ToastCenter.shared.info("余额已增加，正在核对充值流水")
+                            rechargeBalanceBefore = nil
+                        }
+                    }
+                }
             }
-            LogStore.i("充值后余额未变化（\(before)），不出 toast")
+            if !rechargeOpen { rechargeActivity = nil; rechargeBalanceBefore = nil }
         }
     }
 
-    /// 付款码页轮询：扫码付款完成后服务端没有推送，只能比对最新流水
-    private var payWatch: Task<Void, Never>?
+    func resumeRechargeIfNeeded() {
+        guard let activity = rechargeActivity else { return }
+        if Date.now.timeIntervalSince(activity.started) > 900 {
+            rechargeActivity = nil
+            rechargeBalanceBefore = nil
+            rechargeWatch?.cancel()
+            rechargeWatch = nil
+            return
+        }
+        watchRecharge()
+    }
+
+    private func confirmed(_ amounts: [Int], recharge: Bool) {
+        let sum = Double(amounts.reduce(0, +)) / 100
+        let title = recharge ? "充值到账" : "支付成功"
+        let count = amounts.count > 1 ? " · \(amounts.count) 笔" : ""
+        ToastCenter.shared.show(.ok, title + count + String(format: " ¥%.2f", sum), seconds: 3.5)
+        loadCardUser()
+        let session = sessionID
+        Task {
+            if let pending = tradeStatsRequest { await pending.value }
+            guard sessionID == session else { return }
+            await loadTradeStatistics()
+        }
+    }
 
     func startPayWatch() {
         guard payWatch == nil, case .loggedIn = auth else { return }
+        if paymentActivity == nil { paymentActivity = CardActivity(.payment) }
         let api = ykt()
-        payWatch = Task { [weak self] in
-            guard let self else { return }
+        payWatch = Task {
             defer { if !Task.isCancelled { self.payWatch = nil } }
-            guard let base = try? await api.latestTrades(), !Task.isCancelled else { return }
-            let baseline = Set(base.map(\.journo))
-            for i in 0..<50 {
-                try? await Task.sleep(for: .seconds(i < 30 ? 2 : 6))
-                guard !Task.isCancelled, self.yktApi === api else { return }
-                guard let list = try? await api.latestTrades(), !Task.isCancelled else { continue }
-                if let t = list.first(where: { !baseline.contains($0.journo) && (Double($0.amt) ?? 0) < 0 }) {
-                    ToastCenter.shared.ok(String(format: "支付成功 ¥%.2f", abs(Double(t.amt) ?? 0)))
-                    self.loadCardUser()
-                    Task { await self.loadTradeStatistics() }
-                    await self.preparePayCode(force: true)
-                    return
+            var attempts = 0
+            while !Task.isCancelled, self.yktApi === api {
+                if let rows = try? await api.latestTrades(), !Task.isCancelled, self.yktApi === api {
+                    let payments = paymentActivity?.consume(rows) ?? []
+                    if !payments.isEmpty {
+                        confirmed(payments, recharge: false)
+                        _ = await preparePayCode(force: true)
+                        attempts = 0
+                    }
                 }
+                guard !Task.isCancelled else { return }
+                attempts += 1
+                try? await Task.sleep(for: .seconds(attempts < 25 ? 2 : 6))
             }
         }
     }
 
-    func stopPayWatch() {
+    func stopPayWatch(pause: Bool = false) {
+        if !pause { paymentActivity = nil }
         payWatch?.cancel()
         payWatch = nil
     }
@@ -654,7 +725,7 @@ final class AppViewModel: ObservableObject {
     func loadWaterCode(force: Bool = false) {
         if !force, let c = cachedWaterCode() {
             waterCode = .ok(WaterCode(bookCode: c.bookCode, resetCount: c.resetCount))
-            LogStore.i("用水码缓存命中：\(c.bookCode)（重置次数 \(c.resetCount)）")
+            LogStore.i("用水码缓存命中")
             return
         }
         load(\.waterCode) {
@@ -673,7 +744,16 @@ final class AppViewModel: ObservableObject {
     }
     func loadBathRecords() { Task { await refreshBathRecords() } }
 
-    func refreshBathRecords() async {
+    func refreshBathRecords(manual: Bool = false) async {
+        let saved = bathRecordsAsOf
+        await updateBathRecords()
+        if manual {
+            if saved == bathRecordsAsOf { ToastCenter.shared.bad("洗浴记录未更新，请稍后重试") }
+            else { ToastCenter.shared.ok("洗浴记录已更新") }
+        }
+    }
+
+    private func updateBathRecords() async {
         guard case .loggedIn = auth else { return }
         if let bathRecordsRequest { return await bathRecordsRequest.value }
         let api = bath()
@@ -717,6 +797,7 @@ final class AppViewModel: ObservableObject {
     }
 
     func fetchTimetable(week: Int, reuseCurrent: Bool = true) async throws -> PortalWeek {
+        let session = sessionID
         let reference: PortalWeek
         if reuseCurrent, let current = timetable.value,
            let monday = CampusDate.parseDay(current.startDate),
@@ -726,6 +807,7 @@ final class AppViewModel: ObservableObject {
             reference = try await portal().week(includeCourses: false)
         }
 
+        guard session == sessionID else { throw CancellationError() }
         var target = reference
         if week > 0, week != reference.week, let monday = CampusDate.parseDay(reference.startDate) {
             target.week = week
@@ -736,12 +818,13 @@ final class AppViewModel: ObservableObject {
         if let cached = jwTimetable { return buildWeek(target, cached) }
         let fresh = try await jw().timetable()
         try Task.checkCancellation()
+        guard session == sessionID else { throw CancellationError() }
         jwTimetable = fresh
         TimetableCache.save(fresh)
         return buildWeek(target, fresh)
     }
 
-    /// 后台重拉正方课表，与缓存比对：有差异才更新缓存和界面
+    private var scheduleRequest: Task<Bool, Never>?
     func refreshTimetable() {
         let last = TimetableCache.savedAt()
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -749,23 +832,35 @@ final class AppViewModel: ObservableObject {
             LogStore.i("课表缓存未过期，跳过对账")
             return
         }
-        Task {
-            do {
-                let fresh = try await jw().timetable()
-                if TimetableCache.same(jwTimetable, fresh) {
-                    LogStore.i("课表后台刷新：无变化，沿用缓存")
-                } else {
+        guard jwTimetable != nil else { return }
+        Task { _ = await updateSchedule(manual: false) }
+    }
+
+    func updateSchedule(manual: Bool) async -> Bool {
+        let session = sessionID
+        if scheduleRequest == nil {
+            scheduleRequest = Task {
+                defer { if session == sessionID { scheduleRequest = nil } }
+                do {
+                    let fresh = try await withTimeout(45) { try await self.jw().timetable() }
+                    try Task.checkCancellation()
+                    let current = try await withTimeout(30) { try await self.portal().week(includeCourses: false) }
+                    guard sessionID == session, !Task.isCancelled else { return false }
                     jwTimetable = fresh
                     TimetableCache.save(fresh)
-                    LogStore.i("课表后台刷新：有更新，已换缓存")
-                    if let pw = try? await portal().week(includeCourses: false) {
-                        timetable = .ok(buildWeek(pw, fresh))
-                    }
+                    timetable = .ok(buildWeek(current, fresh))
+                    return true
+                } catch {
+                    LogStore.w("课表刷新失败")
+                    return false
                 }
-            } catch {
-                LogStore.w("课表后台刷新失败: \(error.localizedDescription)")
             }
         }
+        let success = await scheduleRequest?.value ?? false
+        if manual && session == sessionID {
+            ToastCenter.shared.show(success ? .ok : .bad, success ? "课表已更新" : "课表刷新失败，请稍后重试")
+        }
+        return success
     }
 
     /// 把整学期课表按周过滤成 PortalWeek 的形态
@@ -800,46 +895,58 @@ final class AppViewModel: ObservableObject {
     func loadNotices(page: Int = 1, search: String = "") {
         load(\.notices) { try await self.portal().notices(page: page, pageSize: 20, search: search) }
     }
-    func loadGrades() { load(\.grades) { try await self.jw().grades() } }
-    /// 未考考试：先给缓存秒开，再后台对账；有差异才换。
-    /// 已有数据时不再进 loading，从二级页返回主页不闪。
-    func loadExams() {
-        if case .idle = exams, let c = ListCache.load("exams", [Exam].self) { exams = .ok(c) }
-        if case .ok = exams {
-            Task { await reconcileExams() }
-            return
+    private var listRequests: [String: Task<Bool, Never>] = [:]
+
+    /// 同一列表的自动加载、下拉与工具栏共用一次网络请求。
+    private func refreshList<T>(_ key: String, title: String, manual: Bool,
+                                state: ReferenceWritableKeyPath<AppViewModel, Ui<T>>,
+                                save: @escaping (T) -> Void = { _ in },
+                                fetch: @escaping () async throws -> T) async {
+        guard case .loggedIn = auth else { return }
+        let session = sessionID
+        if listRequests[key] == nil {
+            if self[keyPath: state].value == nil { self[keyPath: state] = .loading }
+            listRequests[key] = Task {
+                defer { if session == sessionID { listRequests[key] = nil } }
+                do {
+                    let value = try await withTimeout(45, fetch)
+                    guard sessionID == session, !Task.isCancelled else { return false }
+                    save(value)
+                    self[keyPath: state] = .ok(value)
+                    return true
+                } catch {
+                    if sessionID == session, self[keyPath: state].value == nil {
+                        self[keyPath: state] = .err(error.localizedDescription)
+                    }
+                    return false
+                }
+            }
         }
-        load(\.exams) {
-            let v = try await self.jw().exams()
-            ListCache.save("exams", v)
-            return v
+        let success = await listRequests[key]?.value ?? false
+        if manual && session == sessionID {
+            ToastCenter.shared.show(success ? .ok : .bad, title + (success ? "已更新" : "刷新失败，请稍后重试"))
         }
     }
 
-    private func reconcileExams() async {
-        guard let v = try? await jw().exams() else { return }
-        ListCache.save("exams", v)
-        if v != exams.value { exams = .ok(v) }
+    func loadGrades() { Task { await refreshGrades() } }
+    func refreshGrades(manual: Bool = false) async {
+        await refreshList("grades", title: "成绩", manual: manual, state: \.grades) { try await self.jw().grades() }
     }
 
-    /// 待办签到：同考试，先缓存后对账
-    func loadSigns() {
-        if case .idle = signs, let c = ListCache.load("signs", [SignItem].self) { signs = .ok(c) }
-        if case .ok = signs {
-            Task { await reconcileSigns() }
-            return
-        }
-        load(\.signs) {
-            let v = try await self.wz().signs()
-            ListCache.save("signs", v)
-            return v
-        }
+    func loadExams() { Task { await refreshExams() } }
+    func refreshExams(manual: Bool = false) async {
+        let key = "exams-" + account.utf8.map { String(format: "%02x", $0) }.joined()
+        if case .idle = exams, let cached = ListCache.load(key, [Exam].self) { exams = .ok(cached) }
+        await refreshList(key, title: "考试", manual: manual, state: \.exams,
+                          save: { ListCache.save(key, $0) }) { try await self.jw().exams() }
     }
 
-    private func reconcileSigns() async {
-        guard let v = try? await wz().signs() else { return }
-        ListCache.save("signs", v)
-        if v != signs.value { signs = .ok(v) }
+    func loadSigns() { Task { await refreshSigns() } }
+    func refreshSigns(manual: Bool = false) async {
+        let key = "signs-" + account.utf8.map { String(format: "%02x", $0) }.joined()
+        if case .idle = signs, let cached = ListCache.load(key, [SignItem].self) { signs = .ok(cached) }
+        await refreshList(key, title: "签到", manual: manual, state: \.signs,
+                          save: { ListCache.save(key, $0) }) { try await self.wz().signs() }
     }
 
     func loadStudent() { load(\.student) { try await self.jw().studentInfo() } }

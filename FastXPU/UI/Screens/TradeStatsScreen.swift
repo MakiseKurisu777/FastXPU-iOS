@@ -4,153 +4,224 @@ import Charts
 struct TradeStatsScreen: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
-    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var days = 0
-    @State private var onlySpend = true
     @State private var pickedDay: String?
-    @State private var showAllMerchants = false
+    @State private var showAll = false
+    @State private var onlySpend = true
+    @State private var summary: SpendingSummary?
+
+    private struct Input: Equatable {
+        let day: String
+        let range: Int
+        let rows: [Trade]
+    }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             let today = CampusDate.key(context.date)
-            List {
-                Section {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     TradePeriodCard(phase: vm.recentTradesDay == today ? vm.recentTrades : .loading,
                                     date: context.date, retry: refresh)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                }
-
-                Section {
-                    Picker("历史范围", selection: $days) {
-                        ForEach(TradeRange.options, id: \.self) { Text(TradeRange.label($0)).tag($0) }
-                    }
-                    .pickerStyle(.menu)
                     switch vm.trades {
                     case .ok(let ledger):
-                        let start = TradeRange.start(days, now: context.date)
-                        let rows = ledger.rows.filter { (start...today).contains(TradeStat.day($0)) }
-                        let spends = TradeStat.spends(rows)
-                        overview(spends)
-                        if !ledger.isComplete {
-                            Label("当前只取得部分历史流水", systemImage: "info.circle")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                    case .idle, .loading:
-                        ProgressView("正在读取消费历史…")
-                    case .err(let message):
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
-                        Button("重新读取消费历史", action: refresh)
+                        if let summary {
+                            overview(summary, complete: ledger.isComplete)
+                            if !summary.rows.isEmpty {
+                                daily(summary)
+                                if !summary.food.isEmpty { meals(summary.food) }
+                                ranking(summary)
+                            }
+                            transactions(summary)
+                        } else { ProgressView("正在汇总流水…") }
+                    case .idle, .loading: ProgressView("正在读取历史流水…")
+                    case .err(let message): ErrorBox(message: message, onRetry: refresh)
                     }
-                } header: {
-                    Text("消费概览")
-                }
-
-                if let ledger = vm.trades.value {
-                    let start = TradeRange.start(days, now: context.date)
-                    let rows = ledger.rows.filter { (start...today).contains(TradeStat.day($0)) }
-                    let spends = TradeStat.spends(rows)
-                    if !spends.isEmpty {
-                        dailyChart(TradeStat.byDay(spends))
-                        merchants(TradeStat.byMerchant(spends))
-                    }
-                    transactions(onlySpend ? spends : rows)
-                }
+                }.screenContent()
             }
-            .listStyle(.insetGrouped)
+            .background(pal.bg.ignoresSafeArea())
+            .task(id: Input(day: today, range: days, rows: vm.trades.value?.rows ?? [])) {
+                guard let ledger = vm.trades.value else { summary = nil; return }
+                let date = context.date, range = days
+                let value = await Task.detached(priority: .userInitiated) {
+                    SpendingSummary(ledger.rows, days: range, now: date)
+                }.value
+                if !Task.isCancelled { summary = value }
+            }
             .task(id: today) {
                 if vm.recentTradesDay != today || vm.trades.value == nil { await vm.loadTradeStatistics() }
             }
         }
-        .navigationTitle("消费统计")
+        .navigationTitle("消费")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await vm.loadTradeStatistics() }
-        .onChange(of: days) {
-            pickedDay = nil
-            showAllMerchants = false
-        }
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RefreshNow { await reload() } } }
+        .refreshable { await reload() }
+        .onChange(of: days) { pickedDay = nil; showAll = false }
+        .sensoryFeedback(.selection, trigger: days)
     }
 
-    private func refresh() { Task { await vm.loadTradeStatistics() } }
-
-    private func overview(_ spends: [Trade]) -> some View {
-        let total = TradeStat.sum(spends)
-        return MetricRow {
-            Stat(label: "消费总额", value: TradeStat.yuan(total), unit: "元")
-            Stat(label: "消费笔数", value: "\(spends.count)", unit: "笔")
-            Stat(label: "平均每笔", value: TradeStat.yuan(total / Double(max(1, spends.count))), unit: "元")
-        }
-        .padding(.vertical, 5)
+    private func refresh() { Task { await reload() } }
+    private func reload() async {
+        await vm.loadTradeStatistics()
+        let complete = vm.trades.value?.isComplete == true
+        ToastCenter.shared.show(complete ? .ok : .info, complete ? "流水已更新" : "流水未完全更新")
     }
+    private func money(_ amount: Double) -> String { "¥" + TradeStat.yuan(amount) }
 
-    private func dailyChart(_ points: [TradeStat.DayPoint]) -> some View {
-        let ticks = chartTicks(points.map(\.day), limit: typeSize.isAccessibilitySize ? 3 : 4)
-        return Section("每日消费") {
-            VStack(alignment: .leading, spacing: 10) {
-                if let selected = points.first(where: { $0.day == pickedDay }) {
-                    LabeledContent(TradeStat.dayLabel(selected.day), value: TradeStat.yuan(selected.amount) + " 元")
-                        .font(.subheadline)
+    private func overview(_ data: SpendingSummary, complete: Bool) -> some View {
+        SectionCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("消费概览").font(.headline)
+                    Spacer()
+                    Picker("历史范围", selection: $days) {
+                        ForEach(TradeRange.options, id: \.self) { Text(TradeRange.label($0)).tag($0) }
+                    }.pickerStyle(.menu).labelsHidden()
                 }
+                MetricRow {
+                    Stat(label: "消费总额", value: money(data.total))
+                    Stat(label: "消费笔数", value: "\(data.rows.count)")
+                    Stat(label: "平均每笔", value: data.rows.isEmpty ? "—" : money(data.total / Double(data.rows.count)))
+                }
+                if !complete { Label("仅显示已取得的流水", systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(pal.warn) }
+            }
+        }
+    }
+
+    private func daily(_ data: SpendingSummary) -> some View {
+        let points = data.days
+        let selected = points.first { $0.day == pickedDay } ?? points.last
+        return SectionCard {
+            CardTitle(text: "每日消费", trailing: "点选日期查看明细")
+            VStack(spacing: 14) {
                 Chart(points, id: \.day) { point in
-                    BarMark(x: .value("日期", point.day), y: .value("消费（元）", point.amount))
-                        .foregroundStyle(pickedDay == nil || pickedDay == point.day ? pal.accent : pal.accent.opacity(0.34))
-                        .cornerRadius(2)
-                        .accessibilityLabel(TradeStat.dayLabel(point.day))
-                        .accessibilityValue(TradeStat.yuan(point.amount) + " 元")
+                    BarMark(x: .value("日期", point.day), y: .value("金额", point.amount))
+                        .foregroundStyle(pickedDay == nil || pickedDay == point.day ? pal.accent : pal.accent.opacity(0.3))
+                        .cornerRadius(3)
                 }
-                .chartXSelection(value: $pickedDay)
+                .chartXSelection(value: Binding<String?>(get: { pickedDay }, set: { if let day = $0 { pickedDay = day } }))
                 .chartXAxis {
-                    AxisMarks(values: ticks) { value in
-                        if let key = value.as(String.self) {
-                            AxisValueLabel { Text(TradeStat.dayLabel(key)).font(.caption2) }
-                        }
+                    AxisMarks(values: chartTicks(points.map(\.day), limit: 4)) { v in
+                        if let key = v.as(String.self) { AxisValueLabel { Text(TradeStat.dayLabel(key)).font(.caption2).fixedSize() } }
                     }
                 }
-                .chartYAxis {
-                    AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) {
-                        AxisGridLine()
-                        AxisValueLabel()
-                    }
+                .chartXScale(range: .plotDimension(startPadding: 20, endPadding: 20))
+                .frame(height: 164)
+                if let selected {
+                    let entries = data.rows.filter { TradeStat.day($0) == selected.day }
+                    NavigationLink {
+                        LedgerList(rows: entries, title: selected.day)
+                    } label: {
+                        LabeledContent(TradeStat.dayLabel(selected.day) + " · \(entries.count) 笔", value: money(selected.amount))
+                    }.foregroundStyle(pal.accent).pressable()
                 }
-                .frame(height: 150)
-            }
-            .padding(.vertical, 8)
+            }.padding(.vertical, 10)
         }
     }
 
-    private func merchants(_ merchants: [TradeStat.Merchant]) -> some View {
-        Section("商户排行") {
-            ForEach(showAllMerchants ? merchants : Array(merchants.prefix(5)), id: \.name) { item in
-                LabeledContent {
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(TradeStat.yuan(item.amount) + " 元").monospacedDigit()
-                        Text("\(item.count) 笔").font(.caption).foregroundStyle(.secondary)
-                    }
+    private func meals(_ rows: [Trade]) -> some View {
+        let parts = Dictionary(grouping: rows, by: SpendingSummary.meal)
+        let names = ["早餐","午餐","晚餐","其他时段","时间未知"].filter { parts[$0] != nil }
+        let total = TradeStat.sum(rows)
+        return SectionCard {
+            CardTitle(text: "食堂餐次", trailing: "按交易时间估算")
+            ForEach(names, id: \.self) { name in
+                let entries = parts[name] ?? []
+                let amount = TradeStat.sum(entries)
+                Divider().padding(.vertical, 5)
+                NavigationLink { LedgerList(rows: entries, title: name) } label: {
+                    HStack {
+                        Text(name)
+                        Spacer()
+                        Text(money(amount)).monospacedDigit()
+                        Text(amount / max(total, 0.01), format: .percent.precision(.fractionLength(1)))
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }.frame(minHeight: 44).contentShape(Rectangle())
+                }.foregroundStyle(pal.ink).pressable()
+            }
+        }
+    }
+
+    private func ranking(_ data: SpendingSummary) -> some View {
+        let items = data.merchants
+        return SectionCard {
+            CardTitle(text: "商户排行")
+            ForEach(showAll ? items : Array(items.prefix(5)), id: \.name) { item in
+                Divider().padding(.vertical, 12)
+                NavigationLink {
+                    LedgerList(rows: data.rows.filter { TradeStat.name($0) == item.name }, title: item.name)
                 } label: {
-                    Text(item.name)
-                }
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent(item.name, value: money(item.amount)).font(.subheadline.weight(.medium))
+                        ProgressView(value: item.amount / max(items.first?.amount ?? 1, 0.01))
+                        Text("\(item.count) 笔 · 平均 " + money(item.amount / Double(item.count)))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.pressable().foregroundStyle(pal.ink)
             }
-            if merchants.count > 5 {
-                Button(showAllMerchants ? "收起排行" : "显示全部商户") { showAllMerchants.toggle() }
+            if items.count > 5 {
+                Button(showAll ? "收起排行" : "查看全部商户") { showAll.toggle() }
+                    .frame(minHeight: 44).padding(.top, 6)
             }
         }
     }
 
-    private func transactions(_ rows: [Trade]) -> some View {
-        Section("流水明细") {
-            Picker("显示", selection: $onlySpend) {
-                Text("只看消费").tag(true)
-                Text("全部流水").tag(false)
+    private func transactions(_ data: SpendingSummary) -> some View {
+        let rows = onlySpend ? data.rows : data.raw
+        return SectionCard {
+            HStack {
+                NavigationLink { LedgerList(rows: data.raw, title: "历史流水", allowAll: true) } label: {
+                    Label("流水明细", systemImage: "magnifyingglass").font(.headline)
+                }.pressable()
+                Spacer()
+                Picker("流水类型", selection: $onlySpend) {
+                    Text("只看消费").tag(true)
+                    Text("全部流水").tag(false)
+                }.pickerStyle(.menu).labelsHidden()
             }
-            .pickerStyle(.menu)
-
-            if rows.isEmpty {
-                Text("所选范围暂无流水").foregroundStyle(.secondary)
-            }
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                TradeLine(trade: row)
+            if rows.isEmpty { Text("暂无流水").foregroundStyle(.secondary) }
+            LazyVStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    if index > 0 { Divider() }
+                    TradeLine(trade: row).padding(.vertical, 9)
+                }
             }
         }
+    }
+}
+
+private struct LedgerList: View {
+    let rows: [Trade]
+    let title: String
+    var allowAll = false
+    @State private var all = false
+    @State private var query = ""
+    @State private var days = 0
+    var body: some View {
+        let start = TradeRange.start(days, now: .now)
+        let visible = (all ? rows : TradeStat.spends(rows)).filter {
+            (days == 0 || TradeStat.day($0) >= start) &&
+            (query.isEmpty || TradeStat.name($0).localizedCaseInsensitiveContains(query) || $0.date.contains(query))
+        }
+        List {
+            if allowAll {
+                Picker("类型", selection: $all) {
+                    Text("消费").tag(false)
+                    Text("全部流水").tag(true)
+                }.pickerStyle(.segmented)
+                if title == "历史流水" {
+                    Picker("范围", selection: $days) {
+                        ForEach(TradeRange.options, id: \.self) { Text(TradeRange.label($0)).tag($0) }
+                    }
+                }
+            }
+            Section("\(visible.count) 笔 · 支出 ¥\(TradeStat.yuan(TradeStat.sum(TradeStat.spends(visible))))") {
+                ForEach(Array(visible.enumerated()), id: \.offset) { _, trade in TradeLine(trade: trade) }
+                if visible.isEmpty { Text("没有匹配的流水").foregroundStyle(.secondary) }
+            }
+        }.campusList().navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "商户或日期")
     }
 }
 
@@ -274,4 +345,42 @@ enum TradeStat {
             .map { Merchant(name: $0.key, amount: sum($0.value), count: $0.value.count) }
             .sorted { $0.amount == $1.amount ? $0.name < $1.name : $0.amount > $1.amount }
     }
+}
+
+struct SpendingSummary {
+    let rows: [Trade]
+    let raw: [Trade]
+    let total: Double
+    let food: [Trade]
+    let days: [TradeStat.DayPoint]
+    let merchants: [TradeStat.Merchant]
+
+    init(_ history: [Trade], days range: Int, now: Date) {
+        let interval = TradeRange.start(range, now: now)...CampusDate.key(now)
+        raw = history.filter { interval.contains(TradeStat.day($0)) }
+        let selected = TradeStat.spends(raw)
+        rows = selected
+        total = TradeStat.sum(selected)
+        food = selected.filter(Self.isDining)
+        days = TradeStat.byDay(selected)
+        merchants = TradeStat.byMerchant(selected)
+    }
+
+    static func isDining(_ trade: Trade) -> Bool {
+        let name = trade.merchantName + " " + trade.summary
+        if ["超市","便利店","水电","洗衣"].contains(where: name.contains) { return false }
+        return ["食堂","餐厅","餐饮","餐馆","饭堂","餐铺","档口","餐楼"].contains(where: name.contains)
+    }
+
+    static func meal(_ trade: Trade) -> String {
+        let time = trade.date.dropFirst(10).drop(while: { $0 == " " || $0 == "T" })
+        guard let part = time.split(separator: ":").first, time.contains(":"), let hour = Int(part), (0..<24).contains(hour) else { return "时间未知" }
+        switch hour {
+        case 5..<10: return "早餐"
+        case 10..<15: return "午餐"
+        case 17..<21: return "晚餐"
+        default: return "其他时段"
+        }
+    }
+
 }

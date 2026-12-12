@@ -5,17 +5,17 @@ struct AcademicScreen: View {
         List {
             Section {
                 NavigationLink(value: HomeScreen.Sub.timetable) {
-                    Label("课表", systemImage: "calendar")
+                    HStack { ServiceIcon(symbol: "calendar"); Text("课表") }
                 }
                 NavigationLink(value: HomeScreen.Sub.grades) {
-                    Label("成绩", systemImage: "graduationcap")
+                    HStack { ServiceIcon(symbol: "graduationcap"); Text("成绩") }
                 }
                 NavigationLink(value: HomeScreen.Sub.exams) {
-                    Label("考试", systemImage: "list.bullet.clipboard")
+                    HStack { ServiceIcon(symbol: "list.bullet.clipboard"); Text("考试") }
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("教务")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -27,7 +27,10 @@ struct TimetableView: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("schedule.grid") private var grid = true
+    @AppStorage("schedule.weekend") private var weekend = false
     @State private var week = 0
+    private var useGrid: Bool { grid && !typeSize.isAccessibilitySize }
     @State private var day = CampusDate.weekdayIndex(.now)
     @State private var overview: Ui<PortalWeek> = .idle
 
@@ -35,7 +38,18 @@ struct TimetableView: View {
         Group {
             switch overview {
             case .ok(let value):
-                agenda(value)
+                Group {
+                    if useGrid {
+                        WeekGrid(value: value, weekend: weekend)
+                            .simultaneousGesture(DragGesture(minimumDistance: 35).onEnded { drag in
+                                let x = drag.translation.width
+                                guard abs(x) > 65, abs(x) > 2 * abs(drag.translation.height), drag.startLocation.x > 30 else { return }
+                                if x < 0, value.week < 20 { week = value.week + 1 }
+                                if x > 0, value.week > 1 { week = value.week - 1 }
+                            })
+                            .refreshable { await refreshNow() }
+                    } else { agenda(value) }
+                }
                     .safeAreaInset(edge: .top, spacing: 0) {
                         controls(value)
                     }
@@ -50,13 +64,21 @@ struct TimetableView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("今天") {
-                    day = CampusDate.weekdayIndex(.now)
-                    week = 0
-                }
-                .disabled(week == 0 && day == CampusDate.weekdayIndex(.now))
+                Menu {
+                    Picker("显示方式", selection: $grid) {
+                        Label("周课表", systemImage: "rectangle.split.3x3").tag(true)
+                        Label("列表", systemImage: "list.bullet").tag(false)
+                    }
+                    if useGrid { Toggle("始终显示周末", isOn: $weekend) }
+                    if typeSize.isAccessibilitySize { Text("大字号下自动使用列表") }
+                } label: { Label("课表显示方式", systemImage: useGrid ? "rectangle.split.3x3" : "list.bullet") }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                RefreshNow { await refreshNow() }
             }
         }
+        .sensoryFeedback(.selection, trigger: week)
+        .sensoryFeedback(.selection, trigger: grid)
         .task(id: week) { await load(week) }
         .onReceive(vm.$timetable) { phase in
             if week == 0, let value = phase.value,
@@ -64,6 +86,10 @@ struct TimetableView: View {
                 overview = .ok(value)
             }
         }
+    }
+
+    private func refreshNow() async {
+        if await vm.updateSchedule(manual: true) { await load(week) }
     }
 
     private func load(_ selection: Int) async {
@@ -109,7 +135,9 @@ struct TimetableView: View {
                 .disabled(value.week >= 20)
             }
             .buttonStyle(.borderless)
-            if typeSize.isAccessibilitySize {
+            if useGrid {
+                if week != 0 && monday != CampusDate.monday(containing: .now) { Button("回到本周") { week = 0 }.font(.subheadline) }
+            } else if typeSize.isAccessibilitySize {
                 Picker("查看日期", selection: $day) {
                     Text("整周").tag(0)
                     ForEach(1...7, id: \.self) { index in
@@ -125,20 +153,20 @@ struct TimetableView: View {
                     }
                 }
                 HStack {
-                    Button(day == 0 ? "整周已选" : "查看整周") { day = 0 }
-                        .disabled(day == 0)
-                        .frame(minHeight: 44)
+                    Button(day == 0 ? "按天查看" : "查看整周") {
+                        day = day == 0 ? CampusDate.weekdayIndex(.now) : 0
+                    }.frame(minHeight: 44)
                     Spacer()
-                    if day != 0 {
-                        Text(weekdays[day - 1]).foregroundStyle(.secondary).accessibilityHidden(true)
+                    if week != 0 || day != CampusDate.weekdayIndex(.now) {
+                        Button("回到今天") { day = CampusDate.weekdayIndex(.now); week = 0 }
                     }
                 }
                 .font(.subheadline)
                 .padding(.horizontal, 5)
             }
         }
-        .screenContent(maxWidth: 640)
-        .background(.bar)
+        .padding(.horizontal, 16).padding(.bottom, 6)
+        .background(pal.bg)
     }
 
     private func dayButton(_ index: Int, monday: Date?) -> some View {
@@ -160,7 +188,7 @@ struct TimetableView: View {
                         in: RoundedRectangle(cornerRadius: Shape.s))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .pressable()
         .accessibilityLabel(date.map { "\(weekdays[index - 1]) \(CampusDate.short($0))" } ?? weekdays[index - 1])
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -201,10 +229,121 @@ struct TimetableView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .refreshable {
-            if week == 0 { vm.refreshTimetable() }
-            await load(week)
+        .campusList()
+        .refreshable { await refreshNow() }
+    }
+}
+
+private struct WeekGrid: View {
+    let value: PortalWeek
+    let weekend: Bool
+    @Environment(\.pal) private var pal
+    @ScaledMetric(relativeTo: .caption) private var height: CGFloat = 66
+    private var days: Int { weekend || value.courses.contains { $0.weekday > 5 } ? 7 : 5 }
+    private var count: Int { max(8, value.unitTimes.count, value.courses.map(\.endUnit).max() ?? 0) }
+    private var monday: Date? { CampusDate.parseDay(value.startDate) }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                HStack(spacing: 3) {
+                    Text(monday.map { "\(CampusDate.calendar.component(.month, from: $0))月" } ?? "")
+                        .font(.caption.bold()).frame(width: 41)
+                    ForEach(1...days, id: \.self) { day in
+                        let date = monday.map { CampusDate.addingDays(day - 1, to: $0) }
+                        let today = date.map { CampusDate.key($0) == CampusDate.key(.now) } ?? false
+                        VStack(spacing: 2) {
+                            Text(String(weekdays[day-1].suffix(1))).font(.caption)
+                            if let date { Text("\(CampusDate.calendar.component(.day, from: date))").font(.subheadline.bold()) }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(today ? pal.onAccent : pal.inkSub)
+                        .background(today ? pal.accent : .clear, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }.padding(.bottom, 6)
+                HStack(alignment: .top, spacing: 3) {
+                    VStack(spacing: 0) {
+                        ForEach(1...count, id: \.self) { unit in
+                            VStack(spacing: 2) {
+                                Text("\(unit)").font(.headline)
+                                if value.unitTimes.indices.contains(unit - 1) {
+                                    Text(value.unitTimes[unit-1]).font(.caption2).monospacedDigit()
+                                        .foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
+                                }
+                            }.frame(width: 41, height: height)
+                        }
+                    }
+                    ForEach(1...days, id: \.self) { day in column(day) }
+                }
+            }
+            .padding(.horizontal, 8).padding(.vertical, 12)
+            .background(pal.surface, in: RoundedRectangle(cornerRadius: Shape.l, style: .continuous))
+            .padding(.horizontal, 8)
+            if value.courses.isEmpty { Text("本周没有课").foregroundStyle(.secondary).padding() }
+        }
+    }
+
+    private func groups(_ day: Int) -> [[PortalCourse]] {
+        let courses = value.courses.filter { $0.weekday == day }.sorted { $0.startUnit < $1.startUnit }
+        var result: [[PortalCourse]] = []
+        var end = 0
+        for course in courses {
+            if course.startUnit <= end && !result.isEmpty { result[result.count - 1].append(course) }
+            else { result.append([course]) }
+            end = max(end, course.endUnit)
+        }
+        return result
+    }
+
+    private func column(_ day: Int) -> some View {
+        let today = monday.map { CampusDate.key(CampusDate.addingDays(day - 1, to: $0)) == CampusDate.key(.now) } ?? false
+        return VStack(spacing: 0) {
+            ForEach(1...count, id: \.self) { _ in
+                Divider().frame(height: height, alignment: .top)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(today ? pal.accent.opacity(0.05) : .clear, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(alignment: .top) {
+            GeometryReader { proxy in
+                ForEach(Array(groups(day).enumerated()), id: \.offset) { _, group in
+                    let course = group[0]
+                    let end = group.map(\.endUnit).max() ?? course.endUnit
+                    let span = max(1, end - course.startUnit + 1)
+                    let colors: [Color] = [.blue, .orange, .pink, .teal, .purple, .indigo, .green]
+                    let color = colors[course.name.utf8.reduce(0) { ($0 * 31 + Int($1)) % colors.count }]
+                    NavigationLink {
+                        if group.count == 1 {
+                            CourseDetails(course: course, times: value.unitTimes)
+                        } else {
+                            List(Array(group.enumerated()), id: \.offset) { _, item in
+                                NavigationLink { CourseDetails(course: item, times: value.unitTimes) }
+                                label: { AgendaCourseRow(course: item, times: value.unitTimes) }
+                            }.campusList().navigationTitle("重叠课程")
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Capsule().fill(color).frame(height: 4)
+                            if group.count > 1 { Text("\(group.count)门").font(.caption.bold()).foregroundStyle(pal.accent) }
+                            Spacer(minLength: 0)
+                            Text(course.name).font(.caption.bold()).lineLimit(span == 1 ? 2 : 4)
+                            if !course.place.isEmpty && span > 1 {
+                                Text(course.place).font(.caption2).lineLimit(2)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(pal.ink).multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.8).padding(3)
+                        .frame(width: proxy.size.width, height: height * CGFloat(span) - 4)
+                        .background(color.opacity(0.23), in: RoundedRectangle(cornerRadius: 9))
+                        .background(pal.surface, in: RoundedRectangle(cornerRadius: 9))
+                        .contentShape(Rectangle())
+                    }
+                    .pressable()
+                    .accessibilityLabel("\(weekdays[day-1])，\(units(course))，\(group.map(\.name).joined(separator: "，"))，\(course.place)")
+                    .offset(y: CGFloat(max(0, course.startUnit - 1)) * height + 2)
+                }
+            }
         }
     }
 }
@@ -261,7 +400,7 @@ private struct CourseDetails: View {
     var body: some View {
         List {
             Section {
-                Text(course.name).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 12) { ServiceIcon(symbol: "book.fill"); Text(course.name).font(.title2.bold()).accessibilityAddTraits(.isHeader) }.padding(.vertical, 6)
                 if (1...7).contains(course.weekday) {
                     LabeledContent("星期", value: weekdays[course.weekday - 1])
                 }
@@ -278,7 +417,7 @@ private struct CourseDetails: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("课程详情")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -316,8 +455,8 @@ struct GradeView: View {
                             }
                         }
                     }
-                    .listStyle(.insetGrouped)
-                    .refreshable { vm.loadGrades() }
+                    .campusList()
+                    .refreshable { await vm.refreshGrades(manual: true) }
                 }
             case .idle, .loading:
                 Loading()
@@ -326,6 +465,7 @@ struct GradeView: View {
             }
         }
         .navigationTitle("成绩")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RefreshNow { await vm.refreshGrades(manual: true) } } }
         .navigationBarTitleDisplayMode(.inline)
         .task { if case .idle = vm.grades { vm.loadGrades() } }
     }
@@ -372,8 +512,8 @@ private struct GradeRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(g.gaGrade.isEmpty ? "--" : g.gaGrade)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(failed ? pal.bad : pal.ok)
+                    .font(.title3.bold()).monospacedDigit()
+                    .foregroundStyle(failed ? pal.bad : pal.accent)
                 Text("绩点 \(g.gp)").font(.caption).foregroundStyle(pal.inkFaint)
             }
         }
@@ -404,8 +544,8 @@ struct ExamView: View {
                             }
                         }
                     }
-                    .listStyle(.insetGrouped)
-                    .refreshable { vm.loadExams() }
+                    .campusList()
+                    .refreshable { await vm.refreshExams(manual: true) }
                 }
             case .idle, .loading:
                 Loading()
@@ -414,6 +554,7 @@ struct ExamView: View {
             }
         }
         .navigationTitle("考试")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RefreshNow { await vm.refreshExams(manual: true) } } }
         .navigationBarTitleDisplayMode(.inline)
         .task { if case .idle = vm.exams { vm.loadExams() } }
     }
@@ -427,7 +568,8 @@ private struct ExamRow: View {
         let done = e.state.contains("已结束")
         VStack(alignment: .leading, spacing: 5) {
             LabeledContent {
-                Text(e.state).font(.footnote).foregroundStyle(done ? pal.inkFaint : pal.ok)
+                Text(e.state).font(.caption.bold()).foregroundStyle(done ? pal.inkFaint : pal.ok)
+                    .padding(7).background((done ? pal.inkFaint : pal.ok).opacity(0.12), in: Capsule())
             } label: {
                 Text(e.displayCourse)
                     .font(.subheadline.weight(.semibold))
@@ -445,7 +587,7 @@ struct ExamDetailView: View {
     var body: some View {
         List {
             Section {
-                Text(exam.displayCourse).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 12) { ServiceIcon(symbol: "calendar.badge.clock"); Text(exam.displayCourse).font(.title2.bold()).accessibilityAddTraits(.isHeader) }.padding(.vertical, 6)
                 if !exam.timePlace.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("时间与地点").font(.footnote).foregroundStyle(.secondary)
@@ -456,7 +598,7 @@ struct ExamDetailView: View {
                 if !exam.confirmed.isEmpty { LabeledContent("确认状态", value: exam.confirmed) }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("考试详情")
         .navigationBarTitleDisplayMode(.inline)
     }

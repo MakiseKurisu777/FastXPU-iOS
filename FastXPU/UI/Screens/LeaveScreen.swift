@@ -127,7 +127,7 @@ private struct LeaveListView: View {
                         }
                     }
                 }
-                .listStyle(.insetGrouped)
+                .campusList()
                 .refreshable { vm.loadLeaves() }
             case .ok:
                 ContentUnavailableView("暂无请假记录", systemImage: "calendar")
@@ -183,7 +183,7 @@ private struct LeaveSummaryRow: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
         VStack(alignment: .leading, spacing: 5) {
             headerLayout {
-                Text(leave.leaveType).font(.headline)
+                Label(leave.leaveType, systemImage: "calendar.badge.clock").font(.headline)
                 if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
                 LeaveStatusLabel(status: leave.status)
             }
@@ -230,7 +230,7 @@ private struct LeaveDetailView: View {
                     studentInformation(leave)
                     actions(leave)
                 }
-                .listStyle(.insetGrouped)
+                .campusList()
                 .refreshable { vm.loadLeaveDetail(id: id) }
             case .idle, .loading, .ok:
                 Loading(text: "正在读取请假详情…")
@@ -481,7 +481,7 @@ private struct LeaveSupplementScreen: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle(kind.title)
         .refreshable { await load() }
         .task(id: retry) { await load() }
@@ -551,7 +551,7 @@ private struct LeaveSavedRecordScreen: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle(kind == .delays ? "延期详情" : "行程详情")
         .task(id: retry) {
             data = .loading
@@ -584,7 +584,7 @@ private struct ApprovalRow: View {
         }
         VStack(alignment: .leading, spacing: 5) {
             LabeledContent {
-                if !status.0.isEmpty { Text(status.0).font(.footnote).foregroundStyle(status.1) }
+                if !status.0.isEmpty { Text(status.0).font(.caption.bold()).foregroundStyle(status.1).padding(7).background(status.1.opacity(0.12), in: Capsule()) }
             } label: {
                 Text(name).font(.subheadline.weight(.semibold))
             }
@@ -609,8 +609,8 @@ private struct LeaveProofView: View {
                 ScrollView {
                     VStack(spacing: 12) {
                         SectionCard(padding: 20) {
-                            Text("西安工程大学学生请假凭证")
-                                .font(.system(size: 15, weight: .medium)).foregroundStyle(pal.ink)
+                            Label("西安工程大学学生请假凭证", systemImage: "checkmark.seal")
+                                .font(.headline).foregroundStyle(pal.ink)
                             Spacer().frame(height: 14)
                             if !d.qrcode.isEmpty {
                                 QrView(content: d.qrcode)
@@ -848,6 +848,7 @@ private struct LeaveApplyView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("存草稿") { if let setting { submit(0, setting: setting) } }
@@ -860,7 +861,7 @@ private struct LeaveApplyView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .background(.regularMaterial)
             }
         }
         .navigationTitle("申请请假")
@@ -995,6 +996,7 @@ private struct LeaveDelayView: View {
                     Text(error).font(.footnote).foregroundStyle(pal.bad)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom) {
                 let ready = setting != nil
                     && !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !vm.action.isLoading
@@ -1003,7 +1005,7 @@ private struct LeaveDelayView: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .background(.regularMaterial)
             }
         }
     }

@@ -69,8 +69,8 @@ struct SignScreen: View {
                             }
                         }
                     }
-                    .listStyle(.insetGrouped)
-                    .refreshable { vm.loadSigns() }
+                    .campusList()
+                    .refreshable { await vm.refreshSigns(manual: true) }
                 }
             case .idle, .loading:
                 Loading()
@@ -80,6 +80,7 @@ struct SignScreen: View {
         }
         .background(pal.bg.ignoresSafeArea())
         .navigationTitle("签到")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RefreshNow { await vm.refreshSigns(manual: true) } } }
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { vm.loadSigns() }
     }
@@ -99,7 +100,8 @@ private struct SignRow: View {
         VStack(alignment: .leading, spacing: 5) {
             LabeledContent {
                 Text(statusText(s.signStatus, s.type))
-                    .font(.footnote).foregroundStyle(statusColor())
+                    .font(.caption.bold()).foregroundStyle(statusColor())
+                    .padding(.horizontal, 9).padding(.vertical, 5).background(statusColor().opacity(0.12), in: Capsule())
             } label: {
                 Text(s.signTitle.isEmpty ? "签到" : s.signTitle).font(.subheadline.weight(.semibold))
             }
@@ -123,7 +125,7 @@ private struct Tag: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(pal.accentSoft)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .clipShape(Capsule())
     }
 }
 
@@ -149,16 +151,16 @@ struct SignDetailView: View {
                     ScrollView {
                         VStack(spacing: 12) {
                             SectionCard {
-                                Tag(text: modeName(s.signMode))
+                                HStack { ServiceIcon(symbol: "location.fill"); Tag(text: modeName(s.signMode)) }
                                 Spacer().frame(height: 10)
                                 Text(s.signTitle)
-                                    .font(.system(size: 18, weight: .medium)).foregroundStyle(pal.ink)
+                                    .font(.title3.bold()).foregroundStyle(pal.ink)
                                 Spacer().frame(height: 6)
                                 Text("\(fmtDot(s.start)) 至 \(fmtDot(s.end))")
-                                    .font(.system(size: 13)).foregroundStyle(pal.inkSub)
+                                    .font(.footnote).foregroundStyle(pal.inkSub)
                                 Spacer().frame(height: 6)
                                 Text("\(s.createName)（\(s.createCollege)）发布")
-                                    .font(.system(size: 13)).foregroundStyle(pal.inkSub)
+                                    .font(.footnote).foregroundStyle(pal.inkSub)
                             }
 
                             SectionCard {
@@ -175,7 +177,7 @@ struct SignDetailView: View {
                                 Button { vm.syncSign(signId: s.signId) } label: {
                                     SectionCard {
                                         Text("签到状态未同步，点这里手动同步")
-                                            .font(.system(size: 13)).foregroundStyle(pal.accent)
+                                            .font(.footnote).foregroundStyle(pal.accent)
                                     }
                                 }
                                 .pressable()
@@ -203,9 +205,9 @@ struct SignDetailView: View {
                     // 底部操作区
                     VStack(alignment: .leading, spacing: 8) {
                         switch vm.action {
-                        case .ok(let t): Text(t).font(.system(size: 13)).foregroundStyle(pal.ok)
-                        case .err(let m): Text(m).font(.system(size: 13)).foregroundStyle(pal.bad)
-                        case .loading: Text("提交中…").font(.system(size: 13)).foregroundStyle(pal.inkSub)
+                        case .ok(let t): Text(t).font(.footnote).foregroundStyle(pal.ok)
+                        case .err(let m): Text(m).font(.footnote).foregroundStyle(pal.bad)
+                        case .loading: Text("提交中…").font(.footnote).foregroundStyle(pal.inkSub)
                         case .idle: EmptyView()
                         }
                         if s.signStatus == 2 {

@@ -58,10 +58,15 @@ enum Portal {
             headers: ["Authorization": "Basic \(basic)", "Accept": "application/json"]
         )
         let j = JO.parse(r.body) ?? JO(nil)
-        guard j.has("access_token") else {
-            throw XpuError("登录失败: \(String(r.body.prefix(300)))")
+        let token = j.str("access_token")
+        guard !token.isEmpty else {
+            let message = j.str("message").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !message.isEmpty, message.count <= 100, !message.contains("<") {
+                throw XpuError("登录失败：\(message)")
+            }
+            throw XpuError("统一认证未返回有效登录信息，请稍后重试")
         }
-        return j.str("access_token")
+        return token
     }
 
     static func ticket(_ at: String) async throws -> String {

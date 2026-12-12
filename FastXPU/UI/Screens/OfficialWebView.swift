@@ -55,7 +55,7 @@ struct YearlyScreen: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(10)
                     .frame(maxWidth: .infinity)
-                    .background(pal.surface)
+                    .background(.regularMaterial, in: Capsule()).padding(12)
             }
         }
     }
@@ -121,7 +121,7 @@ struct OfficialPageScreen: View {
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(10)
                     .frame(maxWidth: .infinity)
-                    .background(pal.surface)
+                    .background(.regularMaterial, in: Capsule()).padding(12)
             }
         }
     }

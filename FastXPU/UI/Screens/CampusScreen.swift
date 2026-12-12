@@ -138,7 +138,7 @@ struct StudentAffairsScreen: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("学工")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { load() }
@@ -177,7 +177,7 @@ struct StudentAffairsScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .pressable()
     }
 
     private func row(_ title: String, icon: String, detail: String) -> some View {
@@ -187,11 +187,7 @@ struct StudentAffairsScreen: View {
                 Text(detail).font(.footnote).foregroundStyle(.secondary)
             }
         } icon: {
-            Image(systemName: icon)
-                .font(.body.weight(.medium))
-                .foregroundStyle(pal.accent)
-                .frame(width: 36, height: 36)
-                .background(pal.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+            ServiceIcon(symbol: icon)
         }
         .padding(.vertical, 3)
     }
@@ -237,7 +233,7 @@ private struct DormCard: View {
 
     var body: some View {
         SectionCard {
-            CardTitle(text: "\(r.buildingName) \(r.roomName)", trailing: r.roomType)
+            HStack { ServiceIcon(symbol: "bed.double.fill"); CardTitle(text: "\(r.buildingName) \(r.roomName)", trailing: r.roomType) }
             Spacer().frame(height: 12)
             MetricRow {
                 Stat(label: "剩余电量",
@@ -274,7 +270,13 @@ struct NetView: View {
             Section("用量与余额") {
                 switch vm.net {
                 case .ok(let account):
-                    LabeledContent("已用流量", value: traffic(account.useFlowMb))
+                    HStack(spacing: 14) {
+                        ServiceIcon(symbol: "wifi")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("已用流量").font(.subheadline).foregroundStyle(.secondary)
+                            Text(traffic(account.useFlowMb)).font(.title.bold()).monospacedDigit()
+                        }
+                    }.padding(.vertical, 6)
                     LabeledContent("已用时长", value: duration(account.useTimeMin))
                     LabeledContent("账户余额", value: String(format: "%.2f 元", account.leftMoney))
                     DisclosureGroup("账户与套餐详情") {
@@ -324,7 +326,7 @@ struct NetView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .campusList()
         .navigationTitle("校园网")
         .navigationBarTitleDisplayMode(.inline)
         .task {
@@ -404,7 +406,7 @@ private struct NetDeviceRow: View {
                 }
             }
         } icon: {
-            Image(systemName: device.symbol).foregroundStyle(pal.accent)
+            ServiceIcon(symbol: device.symbol)
         }
         .padding(.vertical, 4)
         .onAppear { note = NetNote.get(device.mac) }
@@ -420,7 +422,7 @@ private struct NetDeviceDetails: View {
     var body: some View {
         Form {
             Section("设备") {
-                LabeledContent("类型", value: device.displayKind)
+                HStack { ServiceIcon(symbol: device.symbol); Text(device.displayKind).font(.headline) }
                 if !device.mac.isEmpty { LabeledContent("MAC 地址", value: device.mac) }
                 if let ip = log?.ip, !ip.isEmpty {
                     LabeledContent("最近 IP", value: ip)

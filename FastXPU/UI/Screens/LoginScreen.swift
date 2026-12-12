@@ -30,12 +30,13 @@ struct LoginScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Image(systemName: "graduationcap")
+                    Image(systemName: "graduationcap.fill")
+                        .frame(width: 76, height: 76).background(pal.accentSoft, in: RoundedRectangle(cornerRadius: Shape.l))
                         .font(.largeTitle)
                         .foregroundStyle(pal.accent)
                         .accessibilityHidden(true)
                     Text("Fast XPU").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                    Text("西安工程大学").font(.subheadline).foregroundStyle(.secondary)
+                    Text("西安工程大学 · 第三方校园服务").font(.subheadline).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 8)
 
@@ -69,6 +70,7 @@ struct LoginScreen: View {
                                 Image(systemName: showPwd ? "eye.slash" : "eye")
                                     .frame(width: 44, height: 44)
                             }
+                            .pressable()
                             .accessibilityLabel(showPwd ? "隐藏密码" : "显示密码")
                         }
                     }

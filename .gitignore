@@ -17,9 +17,6 @@ xcuserdata/
 .DS_Store
 ._*
 
-# 图标由 Scripts/make-icon.swift 生成，不入库
-FastXPU/Assets.xcassets/AppIcon.appiconset/AppIcon.png
-
 # 本机密钥，不入库
 FastXPU/Core/Secrets.swift
 

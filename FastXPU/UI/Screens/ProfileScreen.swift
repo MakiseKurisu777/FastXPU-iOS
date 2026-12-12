@@ -14,12 +14,19 @@ struct ProfileScreen: View {
 
     var body: some View {
         List {
+            Section {
+                HStack(spacing: 14) {
+                    ServiceIcon(symbol: "person.crop.circle")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(vm.portalUser.value?.name ?? "校园账号").font(.title2.bold())
+                        Text(vm.portalUser.value?.dept ?? vm.account).foregroundStyle(.secondary)
+                    }
+                }.padding(.vertical, 8)
+            }
             Section("账号") {
                 switch vm.portalUser {
                 case .ok(let user):
                     LabeledContent("学号", value: user.account.isEmpty ? vm.account : user.account)
-                    LabeledContent("姓名", value: user.name)
-                    LabeledContent("院系", value: user.dept)
                     LabeledContent("身份", value: user.type)
                     LabeledContent("手机", value: user.phone)
                     LabeledContent("性别", value: user.sex)
@@ -32,6 +39,7 @@ struct ProfileScreen: View {
             }
 
             Section("关于") {
+                NavigationLink { LogScreen() } label: { Label("调试日志", systemImage: "doc.text.magnifyingglass") }
                 LabeledContent("版本", value: version)
             }
 
@@ -39,8 +47,8 @@ struct ProfileScreen: View {
                 Button("退出登录", role: .destructive) { confirmLogout = true }
             }
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("我的")
+        .campusList()
+        .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { vm.loadPortalUser() }
         .confirmationDialog("退出登录", isPresented: $confirmLogout, titleVisibility: .visible) {

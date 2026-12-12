@@ -3,7 +3,8 @@ import UIKit
 
 struct PayScreen: View {
     @ObservedObject var vm: AppViewModel
-    var onRecharge: () -> Void = {}
+    let onSpending: () -> Void
+    @State private var showingRecharge = false
     @Environment(\.pal) private var pal
     @Environment(\.scenePhase) private var scenePhase
     @State private var openedAt: ContinuousClock.Instant?
@@ -15,7 +16,7 @@ struct PayScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 12) {
+            VStack(spacing: 16) {
                 codeCard
                 cardInfo
                 TimelineView(.everyMinute) { context in
@@ -39,8 +40,25 @@ struct PayScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("充值", action: onRecharge)
+                Button("充值") {
+                    vm.openOfficialRecharge()
+                    showingRecharge = true
+                }
             }
+        }
+        // 两种入口共用当前导航栈，按钮关闭和侧滑返回都触发到账核验。
+        .navigationDestination(isPresented: $showingRecharge) {
+            switch vm.official {
+            case .ok(let page):
+                OfficialWebView(page: page) { vm.clearOfficial() }
+            case .idle, .loading:
+                Loading(text: "正在准备官方充值页…")
+            case .err(let message):
+                ErrorBox(message: message) { vm.openOfficialRecharge() }
+            }
+        }
+        .onChange(of: showingRecharge) { _, presented in
+            if !presented { vm.clearOfficial() }
         }
         .refreshable {
             await vm.preparePayCode(force: true)
@@ -56,11 +74,13 @@ struct PayScreen: View {
             vm.stopPayWatch()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { vm.stopPayWatch() }
+            if phase != .active { vm.stopPayWatch(pause: true) }
         }
         .task(id: RefreshContext(phase: scenePhase, revision: vm.paySessionRevision)) {
             guard scenePhase == .active else { return }
             var ready = await vm.preparePayCode()
+            guard !Task.isCancelled else { return }
+            if ready { vm.startPayWatch() }
             // 先让 SwiftUI 显示已取到的二维码，再启动余额、流水和支付监听。
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
@@ -68,7 +88,6 @@ struct PayScreen: View {
             if vm.recentTradesDay != CampusDate.key(.now) || vm.trades.value == nil {
                 Task { await vm.loadTradeStatistics() }
             }
-            if ready { vm.startPayWatch() }
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: ready ? vm.paymentRefreshDelay : .seconds(8))
@@ -90,7 +109,8 @@ struct PayScreen: View {
         SectionCard(padding: 16) {
             VStack(spacing: 10) {
                 HStack {
-                    Label("校园卡", systemImage: "creditcard")
+                    ServiceIcon(symbol: "creditcard.fill")
+                    Text("校园卡")
                         .font(.headline)
                     Spacer()
                     Button("刷新付款码", systemImage: "arrow.clockwise") {
@@ -98,7 +118,7 @@ struct PayScreen: View {
                     }
                     .labelStyle(.iconOnly)
                     .frame(minWidth: 44, minHeight: 44)
-                    .disabled(vm.payCode.isLoading)
+                    .pressable().disabled(vm.payCode.isLoading)
                 }
                 switch vm.payCode {
                 case .ok(let image):
@@ -124,7 +144,7 @@ struct PayScreen: View {
                     }
                     .frame(minHeight: 240)
                 }
-                Text("请出示给收银机扫码")
+                Label("请出示给收银机扫码", systemImage: "viewfinder")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -135,7 +155,7 @@ struct PayScreen: View {
     private var cardInfo: some View {
         SectionCard {
             VStack(alignment: .leading, spacing: 10) {
-                CardTitle(text: "卡片信息")
+                CardTitle(text: "卡片信息", trailing: "人民币")
                 switch vm.cardUser {
                 case .ok(let card):
                     MetricRow {
@@ -177,8 +197,8 @@ struct PayScreen: View {
                 }
 
                 Divider()
-                NavigationLink { TradeStatsScreen(vm: vm) } label: {
-                    Label("查看消费明细", systemImage: "chart.bar.xaxis")
+                Button(action: onSpending) {
+                    Label("查看消费分析与明细", systemImage: "chart.bar.xaxis")
                         .font(.subheadline.weight(.medium))
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
