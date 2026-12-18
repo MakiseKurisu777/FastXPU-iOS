@@ -56,5 +56,18 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>ScheduleGroup</key>
+	<string>$(XPU_GROUP)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>fastxpu</string>
+			</array>
+			<key>CFBundleURLName</key>
+			<string>local.fastxpu.schedule</string>
+		</dict>
+	</array>
 </dict>
 </plist>

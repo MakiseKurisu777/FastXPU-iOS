@@ -9,7 +9,10 @@ private enum CampusTab: Int, CaseIterable {
 struct HomeScreen: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
+    @Environment(\.scenePhase) private var phase
     @State private var tab = CampusTab.home
+    @State private var payRoot = UUID()
+    @State private var scheduleRoot = UUID()
     @State private var spendingPath = NavigationPath()
     @State private var path = NavigationPath()
     @ObservedObject private var stage = StageBus.shared
@@ -44,6 +47,31 @@ struct HomeScreen: View {
                     .tag(item)
             }
         }
+        .onChange(of: vm.widgetRoute, initial: true) { _, route in
+            guard let route else { return }
+            switch route {
+            case .schedule: scheduleRoot = UUID(); tab = .timetable
+            case .pay: payRoot = UUID(); tab = .pay
+            case .spending: spendingPath = NavigationPath(); tab = .spending
+            case .sign, .exams:
+                path = NavigationPath([route == .sign ? Sub.sign : Sub.exams])
+                tab = .home
+            }
+            vm.widgetRoute = nil
+        }
+        .task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                await vm.onForeground()
+                await vm.waitForPaymentPreparation()
+                guard !Task.isCancelled else { return }
+                await vm.refreshExams()
+                let now = Date()
+                let midnight = CampusDate.addingDays(1, to: CampusDate.calendar.startOfDay(for: now))
+                do { try await Task.sleep(for: .seconds(max(1, midnight.timeIntervalSince(now)))) }
+                catch { return }
+            }
+        }
     }
 
     private var payment: some View {
@@ -56,8 +84,8 @@ struct HomeScreen: View {
     @ViewBuilder private func destination(_ item: CampusTab) -> some View {
         switch item {
         case .home: dashboard
-        case .timetable: NavigationStack { TimetableView(vm: vm) }
-        case .pay: NavigationStack { payment }
+        case .timetable: NavigationStack { TimetableView(vm: vm) }.id(scheduleRoot)
+        case .pay: NavigationStack { payment }.id(payRoot)
         case .spending: NavigationStack(path: $spendingPath) { TradeStatsScreen(vm: vm) }
         }
     }
@@ -123,7 +151,6 @@ struct HomeScreen: View {
                 await vm.waitForPaymentPreparation()
                 if Task.isCancelled { return }
                 // 只在还没加载过时才拉：从二级页返回时不重新 loading，卡片不会闪一下
-                if case .idle = vm.exams { vm.loadExams() }
                 if case .idle = vm.signs { vm.loadSigns() }
             }
         }
@@ -288,13 +315,21 @@ private struct TodayTimetable: View {
     }
 }
 
-/// 未考考试：有才显示，没有就整块不占位。state 含「已结束」视为已考完。
+/// 缓存也按北京时间过滤，学校状态延迟时仍能移除过期考试。
 private struct ExamTodoCard: View {
     @ObservedObject var vm: AppViewModel
     @Environment(\.pal) private var pal
 
     var body: some View {
-        let pending = (vm.exams.value ?? []).filter { !$0.state.contains("已结束") }
+        TimelineView(.everyMinute) { context in
+            content(at: context.date)
+        }
+    }
+
+    @ViewBuilder private func content(at now: Date) -> some View {
+        let pending = (vm.exams.value ?? []).filter {
+            ExamWindow.pending(state: $0.state, window: $0.window, at: now)
+        }.sorted { ($0.window?.start ?? $0.window?.day ?? .distantFuture) < ($1.window?.start ?? $1.window?.day ?? .distantFuture) }
         if !pending.isEmpty {
             SectionCard {
                 NavigationLink(value: HomeScreen.Sub.exams) {

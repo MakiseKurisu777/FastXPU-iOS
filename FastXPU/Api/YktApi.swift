@@ -75,6 +75,12 @@ final class YktApi {
 
     func updatePortalSession(_ token: String) { portalAt = token }
 
+    func discardCredential() {
+        cardSession = nil
+        http.cookies.clear()
+        if let rememberedAccount { CardSessionStore.remove(account: rememberedAccount) }
+    }
+
     private func ensureToken(replacing rejectedToken: String? = nil) async throws -> String {
         if let session = cardSession {
             let expired = session.expiresAt.map { $0.timeIntervalSinceNow <= 0 } ?? false
@@ -177,7 +183,13 @@ final class YktApi {
     private static func sessionExpired(_ r: Resp) -> Bool {
         if r.code == 401 || r.code == 403 { return true }
         let body = r.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        let code = JO.parse(body)?.int("code")
+        var response = JO.parse(body)
+        if let encrypted = response, !encrypted.has("success"), encrypted.has("data"),
+           let decoded = JO.parse(Crypto.sm4DecryptBase64(encrypted.str("data"))) {
+            response = decoded
+        }
+        let code = response?.int("code")
+        if let response, !response.bool("success"), CardSync.authFailure(response.str("message")) { return true }
         return body.isEmpty || code == 401 || code == 403
     }
 

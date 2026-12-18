@@ -29,6 +29,7 @@ struct TimetableView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("schedule.grid") private var grid = true
     @AppStorage("schedule.weekend") private var weekend = false
+    @State private var showSharing = false
     @State private var week = 0
     private var useGrid: Bool { grid && !typeSize.isAccessibilitySize }
     @State private var day = CampusDate.weekdayIndex(.now)
@@ -60,11 +61,15 @@ struct TimetableView: View {
             }
         }
         .background(pal.bg.ignoresSafeArea())
+        .alert("小组件共享诊断", isPresented: $showSharing) {
+            Button("知道了", role: .cancel) {}
+        } message: { Text(GroupResolver.diagnostic) }
         .navigationTitle("课表")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
+                    Button("小组件共享诊断", systemImage: "checkmark.shield") { showSharing = true }
                     Picker("显示方式", selection: $grid) {
                         Label("周课表", systemImage: "rectangle.split.3x3").tag(true)
                         Label("列表", systemImage: "list.bullet").tag(false)
@@ -605,6 +610,7 @@ struct ExamDetailView: View {
 }
 
 extension Exam {
+    var window: ExamWindow? { ExamWindow(title: displayCourse, text: timePlace) }
     var displayCourse: String {
         course.components(separatedBy: " -->").first?
             .trimmingCharacters(in: .whitespaces) ?? course

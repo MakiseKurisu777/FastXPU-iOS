@@ -51,9 +51,13 @@ struct RootView: View {
             switch p {
             case .background: vm.markBackground()
             case .active:
-                vm.resumeRechargeIfNeeded()
-                Task { await vm.onForeground() }
+                Task { await vm.onForeground(); vm.resumeRechargeIfNeeded() }
             default: break
+            }
+        }
+        .onOpenURL { url in
+            if url.scheme == "fastxpu", let host = url.host, let route = CampusRoute(rawValue: host) {
+                vm.widgetRoute = route
             }
         }
         .toastLayer()

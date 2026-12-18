@@ -78,13 +78,14 @@ struct PayScreen: View {
         }
         .task(id: RefreshContext(phase: scenePhase, revision: vm.paySessionRevision)) {
             guard scenePhase == .active else { return }
+            vm.loadCardUser()
+            vm.startPayWatch()
             var ready = await vm.preparePayCode()
             guard !Task.isCancelled else { return }
             if ready { vm.startPayWatch() }
-            // 先让 SwiftUI 显示已取到的二维码，再启动余额、流水和支付监听。
+            // 历史统计延后读取，避免阻塞首屏。
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
-            if vm.cardUser.value == nil { vm.loadCardUser() }
             if vm.recentTradesDay != CampusDate.key(.now) || vm.trades.value == nil {
                 Task { await vm.loadTradeStatistics() }
             }
@@ -159,9 +160,21 @@ struct PayScreen: View {
                 switch vm.cardUser {
                 case .ok(let card):
                     MetricRow {
-                        Stat(label: "余额", value: card.balance.isEmpty ? "—" : card.balance, unit: "元")
+                        Stat(label: vm.balancePending ? "余额待更新" : vm.balanceUnverified ? "上次查询" : "余额", value: vm.balancePending ? "—" : card.balance, unit: "元")
                         Stat(label: "单笔限额", value: card.maxAmtQrcode.isEmpty ? "—" : card.maxAmtQrcode, unit: "元")
                         Stat(label: "单日限额", value: card.maxAmtTotalQrcode.isEmpty ? "—" : card.maxAmtTotalQrcode, unit: "元")
+                    }
+                    if vm.balanceUnverified {
+                        Text("余额与流水不一致，请核对学校账单后再支付。")
+                            .font(.footnote.bold()).foregroundStyle(pal.bad)
+                    }
+                    if let checked = vm.balanceChecked {
+                        HStack {
+                            Text(vm.balancePending ? "待更新 · 上次查询" : "余额查询")
+                            Text(checked, format: .dateTime.month().day().hour().minute().second())
+                            Spacer()
+                            Button("刷新") { vm.loadCardUser() }
+                        }.font(.caption).foregroundStyle(.secondary)
                     }
                 case .idle, .loading:
                     ProgressView("正在读取卡片信息…").font(.subheadline)

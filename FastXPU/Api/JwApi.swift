@@ -275,6 +275,9 @@ final class JwApi {
             for cm in cellRe.matches(in: row, range: NSRange(row.startIndex..<row.endIndex, in: row)) {
                 guard let cr = Range(cm.range(at: 1), in: row) else { continue }
                 var v = String(row[cr])
+                // 日期、时间、考场常被换行标签隔开，直接删除会把数字拼在一起。
+                v = v.replacingOccurrences(of: #"<(?:br\b[^>]*|/div|/p)>"#, with: " ", options: [.regularExpression, .caseInsensitive])
+                v = v.replacingOccurrences(of: "&nbsp;", with: " ")
                 v = tagRe.stringByReplacingMatches(in: v, range: NSRange(v.startIndex..<v.endIndex, in: v), withTemplate: "")
                 v = wsRe.stringByReplacingMatches(in: v, range: NSRange(v.startIndex..<v.endIndex, in: v), withTemplate: " ")
                 cells.append(v.trimmingCharacters(in: .whitespaces))

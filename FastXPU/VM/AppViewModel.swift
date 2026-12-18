@@ -64,6 +64,7 @@ final class AppViewModel: ObservableObject {
     private var payRequest: Task<Bool, Never>?
     private var payExpiry: Task<Void, Never>?
     private var payValidUntil: ContinuousClock.Instant?
+    @Published var widgetRoute: CampusRoute?
     @Published var cardUser: Ui<CardUser> = .idle
     @Published private(set) var trades: Ui<TradeHistory> = .idle
     @Published private(set) var recentTrades: Ui<[Trade]> = .idle
@@ -155,6 +156,7 @@ final class AppViewModel: ObservableObject {
                     if !self.account.isEmpty { CardSessionStore.remove(account: self.account) }
                     prefs.removeObject(forKey: AppViewModel.waterCodeKey)
                     TimetableCache.clear()
+                    ScheduleSharing.clear()
                     TradeCache.clear()
                     BathCache.clear()
                 }
@@ -179,6 +181,9 @@ final class AppViewModel: ObservableObject {
 
     /// 退出登录。默认把记住的密码一起清掉，否则下次冷启动又会自动登回来。
     func logout(clearPassword: Bool = true) {
+        restoring?.cancel()
+        restoring = nil
+        lastValidation = nil
         sessionID = UUID()
         for task in listRequests.values { task.cancel() }
         listRequests.removeAll()
@@ -198,6 +203,7 @@ final class AppViewModel: ObservableObject {
         rechargeApi = nil
         jwTimetable = nil
         TimetableCache.clear()
+        ScheduleSharing.clear()
         prefs.removeObject(forKey: AppViewModel.waterCodeKey)
         TradeCache.clear()
         BathCache.clear()
@@ -222,6 +228,7 @@ final class AppViewModel: ObservableObject {
         notices = .idle
         grades = .idle
         exams = .idle
+        widgetRoute = nil
         student = .idle
         wzUser = .idle
         leaves = .idle
@@ -281,6 +288,7 @@ final class AppViewModel: ObservableObject {
         guard rechargeOpen else { return }
         rechargeOpen = false
         official = .idle
+        loadCardUser(recheck: true)
         watchRecharge()
     }
     func clearYearly() { yearly = .idle }
@@ -348,34 +356,55 @@ final class AppViewModel: ObservableObject {
     private var backgroundedAt: Date?
 
     /// 退到后台的时刻。恢复逻辑在 onForeground，避免每次切后台都重登
-    func markBackground() { backgroundedAt = Date() }
+    private var restoring: Task<Void, Never>?
+    private var lastValidation: Date?
+    func markBackground() {
+        backgroundedAt = Date()
+        // 被挂起的请求即使返回也不能再写入或清理下一次取码。
+        payRequest?.cancel()
+        payRequest = nil
+        balanceJob?.cancel()
+        balanceJob = nil
+        if cardUser.value != nil { balancePending = true }
+    }
 
-    /// 后台超过 5 分钟回来：门户 token 和各子系统会话大概率都已失效。
-    /// 先用记住的密码把门户 session 续上，再作废子系统实例，下一次请求自动重走 SSO。
-    /// 这样不用杀进程，也不会出现「点重试还是同一个死 token」。
-    func onForeground() async {
-        guard let t = backgroundedAt else { return }
+    // 两个 scenePhase 回调的执行次序不固定，先到者建立任务。
+    func onForeground(recover: Bool = false) async {
+        if let restoring { await restoring.value; return }
+        let gap = backgroundedAt.map { Date().timeIntervalSince($0) } ?? 0
         backgroundedAt = nil
-        let gap = Int(Date().timeIntervalSince(t))
-        guard gap >= 300, case .loggedIn = auth else { return }
+        guard case .loggedIn = auth, gap >= 300 ||
+            (recover && (lastValidation?.timeIntervalSinceNow ?? -60) < -30) else { return }
+        let id = sessionID
+        restoring = Task {
+            defer { if id == sessionID { restoring = nil } }
+            guard id == sessionID, !Task.isCancelled else { return }
+            lastValidation = .now
+            await validatePortal()
+        }
+        await restoring?.value
+    }
+
+    private func validatePortal() async {
+        let id = sessionID
         let activeAccount = account
         let activeSession = portalAt
-        LogStore.i("回前台：后台 \(gap) 秒，校验门户会话")
+        LogStore.i("校验门户会话")
         do {
             _ = try await Portal.ticket(activeSession)
         } catch {
-            guard account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
-            LogStore.w("门户 token 已失效: \(error.localizedDescription)")
+            guard id == sessionID, account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
+            LogStore.w("门户会话校验失败")
             let p = savedPassword
             if !p.isEmpty, !activeAccount.isEmpty, let at = try? await Portal.login(user: activeAccount, pwd: p) {
-                guard account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
+                guard id == sessionID, account == activeAccount, portalAt == activeSession, case .loggedIn = auth else { return }
                 portalAt = at
                 LogStore.i("已用记住的密码重登门户")
             } else {
                 LogStore.w("门户重登失败，需要用户手动重新登录")
             }
         }
-        guard account == activeAccount, case .loggedIn = auth else { return }
+        guard id == sessionID, account == activeAccount, case .loggedIn = auth else { return }
         invalidateSessions()
     }
 
@@ -449,8 +478,16 @@ final class AppViewModel: ObservableObject {
     @discardableResult
     func preparePayCode(force: Bool = false) async -> Bool {
         guard case .loggedIn = auth else { return false }
+        let id = sessionID
+        await onForeground()
+        guard id == sessionID, !Task.isCancelled, case .loggedIn = auth else { return false }
         if let payRequest { return await payRequest.value }
         if !force, hasUsablePayCode { return true }
+        if let until = payValidUntil, until <= payClock.now {
+            payExpiry?.cancel()
+            payValidUntil = nil
+            payCode = .loading
+        }
 
         return await requestPayCode().value
     }
@@ -466,9 +503,21 @@ final class AppViewModel: ObservableObject {
         let start = payClock.now
         let task = Task(priority: .userInitiated) { [weak self] in
             guard let self else { return false }
-            defer { if self.yktApi === api { self.payRequest = nil } }
+            defer { if !Task.isCancelled, self.yktApi === api { self.payRequest = nil } }
             do {
-                let code = try await api.payCode()
+                let code: PayCode
+                do {
+                    code = try await api.payCode()
+                } catch {
+                    try Task.checkCancellation()
+                    guard self.yktApi === api, case .loggedIn = self.auth,
+                          CardSync.authFailure(error.localizedDescription) else { throw error }
+                    await self.onForeground(recover: true)
+                    try Task.checkCancellation()
+                    guard self.yktApi === api else { return false }
+                    api.discardCredential()
+                    code = try await api.payCode()
+                }
                 let received = self.payClock.now
                 LogStore.i("付款码接口返回：\(start.duration(to: received))")
                 let content = code.qrcode
@@ -479,6 +528,10 @@ final class AppViewModel: ObservableObject {
                 // 现行服务要求每 60 秒刷新；从发起取码开始保守计时。
                 let deadline = start.advanced(by: .seconds(50))
                 guard self.payClock.now < deadline else { throw XpuError("取码超时，请重试") }
+                if let quoted = CardActivity.cents(code.balance), let current = self.cents,
+                   quoted != current, self.balanceJob == nil, case .loggedIn = self.auth {
+                    self.loadCardUser(recheck: true)
+                }
                 self.payExpiry?.cancel()
                 self.payValidUntil = deadline
                 self.payCode = .ok(UIImage(cgImage: raster))
@@ -499,7 +552,8 @@ final class AppViewModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, self.yktApi === api else { return false }
                 LogStore.w("付款码取码失败：\(Http.errCode(error))，耗时 \(start.duration(to: self.payClock.now))")
-                if self.payCode.value == nil { self.payCode = .err(error.localizedDescription) }
+                if self.payCode.value == nil { self.payCode = .err(CardSync.authFailure(error.localizedDescription)
+                    ? "一卡通授权失败，请重试或重新登录" : error.localizedDescription.replacingOccurrences(of: "失败失败", with: "失败")) }
                 return false
             }
         }
@@ -517,6 +571,13 @@ final class AppViewModel: ObservableObject {
 
     private func resetPayCode() {
         stopPayWatch()
+        balanceJob?.cancel()
+        balanceJob = nil
+        balancePending = false
+        balanceChecked = nil
+        balanceUnverified = false
+        reconciliationStarted = nil
+        expectedBalance = nil
         rechargeWatch?.cancel()
         rechargeWatch = nil
         rechargeActivity = nil
@@ -530,8 +591,60 @@ final class AppViewModel: ObservableObject {
         payCode = .idle
         paySessionRevision += 1
     }
-    func loadCardUser() { load(\.cardUser) { try await self.ykt().user() } }
-    /// 优先补齐今日和本周，上限六个月的历史单独更新；筛选在界面本地完成。
+    @Published private(set) var balancePending = false
+    @Published private(set) var balanceChecked: Date?
+    private var balanceJob: Task<Void, Never>?
+    private var expectedBalance: Int?
+    private var reconciliationStarted: Date?
+    @Published private(set) var balanceUnverified = false
+    private var cents: Int? { cardUser.value.flatMap { CardActivity.cents($0.balance) } }
+
+    // 所有余额写入都走同一个任务，避免旧响应覆盖新结果。
+    func loadCardUser(recheck: Bool = false, periodic: Bool = false) {
+        guard case .loggedIn = auth else { return }
+        if periodic && balanceJob != nil { return }
+        balanceJob?.cancel()
+        let id = sessionID
+        let delays = (recheck || expectedBalance != nil) && !periodic ? [0, 2, 3, 5, 10] : [0]
+        if !periodic { balancePending = true }
+        if cardUser.value == nil { cardUser = .loading }
+        balanceJob = Task {
+            defer { if !Task.isCancelled && id == sessionID { balanceJob = nil } }
+            await onForeground()
+            for delay in delays {
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard !Task.isCancelled, id == sessionID,
+                      UIApplication.shared.applicationState == .active else { return }
+                do {
+                    let card = try await ykt().user()
+                    try Task.checkCancellation()
+                    guard id == sessionID, let amount = CardActivity.cents(card.balance) else {
+                        throw XpuError("余额暂不可用")
+                    }
+                    if paymentBalanceBefore == nil { paymentBalanceBefore = amount }
+                    cardUser = .ok(card)
+                    balanceChecked = .now
+                    let status = CardSync.status(actual: amount, expected: expectedBalance,
+                                                 elapsed: -(reconciliationStarted?.timeIntervalSinceNow ?? 0))
+                    balanceUnverified = status == .unverified
+                    balancePending = status == .waiting
+                    if status != .matched { continue }
+                    if expectedBalance != nil {
+                        paymentBalanceBefore = amount
+                        expectedBalance = nil
+                        reconciliationStarted = nil
+                        return
+                    }
+                    if !recheck { return }
+                } catch {
+                    guard !Task.isCancelled, id == sessionID else { return }
+                    balancePending = true
+                    if cardUser.value == nil { cardUser = .err("暂时无法读取卡片信息") }
+                }
+            }
+        }
+    }
+
     func loadTradeStatistics() async {
         guard case .loggedIn = auth else { return }
         if let tradeStatsRequest { return await tradeStatsRequest.value }
@@ -619,21 +732,17 @@ final class AppViewModel: ObservableObject {
                 }
                 if !added.isEmpty {
                     rechargeActivity = nil
-                    rechargeBalanceBefore = nil
                     confirmed(added, recharge: true)
+                    rechargeBalanceBefore = nil
                     return
                 }
-                if delay == 0 || delay == 6 || delay == 12 {
-                    if let card = try? await api.user(), !Task.isCancelled, self.yktApi === api {
-                        cardUser = .ok(card)
-                        if let prior = rechargeBalanceBefore, let amount = CardActivity.cents(card.balance), amount > prior {
-                            ToastCenter.shared.info("余额已增加，正在核对充值流水")
-                            rechargeBalanceBefore = nil
-                        }
-                    }
-                }
+                if delay >= 8 { loadCardUser(periodic: true) }
             }
-            if !rechargeOpen { rechargeActivity = nil; rechargeBalanceBefore = nil }
+            if !rechargeOpen {
+                rechargeActivity = nil
+                rechargeBalanceBefore = nil
+                loadCardUser(periodic: true)
+            }
         }
     }
 
@@ -654,7 +763,11 @@ final class AppViewModel: ObservableObject {
         let title = recharge ? "充值到账" : "支付成功"
         let count = amounts.count > 1 ? " · \(amounts.count) 笔" : ""
         ToastCenter.shared.show(.ok, title + count + String(format: " ¥%.2f", sum), seconds: 3.5)
-        loadCardUser()
+        let baseline = recharge ? rechargeBalanceBefore : paymentBalanceBefore
+        expectedBalance = CardSync.expected(previous: expectedBalance ?? baseline, amounts: amounts, recharge: recharge)
+        reconciliationStarted = .now
+        paymentBalanceBefore = expectedBalance
+        loadCardUser(recheck: true)
         let session = sessionID
         Task {
             if let pending = tradeStatsRequest { await pending.value }
@@ -663,12 +776,17 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    private var paymentBalanceBefore: Int?
     func startPayWatch() {
         guard payWatch == nil, case .loggedIn = auth else { return }
-        if paymentActivity == nil { paymentActivity = CardActivity(.payment) }
+        if paymentActivity == nil {
+            paymentActivity = CardActivity(.payment)
+            paymentBalanceBefore = cents
+        }
         let api = ykt()
         payWatch = Task {
             defer { if !Task.isCancelled { self.payWatch = nil } }
+            await onForeground()
             var attempts = 0
             while !Task.isCancelled, self.yktApi === api {
                 if let rows = try? await api.latestTrades(), !Task.isCancelled, self.yktApi === api {
@@ -681,13 +799,14 @@ final class AppViewModel: ObservableObject {
                 }
                 guard !Task.isCancelled else { return }
                 attempts += 1
+                if attempts % 5 == 0 { loadCardUser(periodic: true) }
                 try? await Task.sleep(for: .seconds(attempts < 25 ? 2 : 6))
             }
         }
     }
 
     func stopPayWatch(pause: Bool = false) {
-        if !pause { paymentActivity = nil }
+        if !pause { paymentActivity = nil; paymentBalanceBefore = nil }
         payWatch?.cancel()
         payWatch = nil
     }
@@ -815,12 +934,16 @@ final class AppViewModel: ObservableObject {
             target.startDate = CampusDate.key(CampusDate.addingDays((week - reference.week) * 7, to: monday))
         }
 
-        if let cached = jwTimetable { return buildWeek(target, cached) }
+        if let cached = jwTimetable {
+            if Schedule.read() == nil { ScheduleSharing.publish(cached, reference: reference, api: jw()) }
+            return buildWeek(target, cached)
+        }
         let fresh = try await jw().timetable()
         try Task.checkCancellation()
         guard session == sessionID else { throw CancellationError() }
         jwTimetable = fresh
         TimetableCache.save(fresh)
+        ScheduleSharing.publish(fresh, reference: reference, api: jw())
         return buildWeek(target, fresh)
     }
 
@@ -848,6 +971,7 @@ final class AppViewModel: ObservableObject {
                     guard sessionID == session, !Task.isCancelled else { return false }
                     jwTimetable = fresh
                     TimetableCache.save(fresh)
+                    ScheduleSharing.publish(fresh, reference: current, api: jw())
                     timetable = .ok(buildWeek(current, fresh))
                     return true
                 } catch {
@@ -936,9 +1060,12 @@ final class AppViewModel: ObservableObject {
     func loadExams() { Task { await refreshExams() } }
     func refreshExams(manual: Bool = false) async {
         let key = "exams-" + account.utf8.map { String(format: "%02x", $0) }.joined()
-        if case .idle = exams, let cached = ListCache.load(key, [Exam].self) { exams = .ok(cached) }
+        if case .idle = exams, let cached = ListCache.load(key, [Exam].self) {
+            exams = .ok(cached)
+            ScheduleSharing.publishExams(cached)
+        }
         await refreshList(key, title: "考试", manual: manual, state: \.exams,
-                          save: { ListCache.save(key, $0) }) { try await self.jw().exams() }
+                          save: { ListCache.save(key, $0); ScheduleSharing.publishExams($0) }) { try await self.jw().exams() }
     }
 
     func loadSigns() { Task { await refreshSigns() } }
